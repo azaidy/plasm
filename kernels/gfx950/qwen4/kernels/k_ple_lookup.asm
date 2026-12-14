@@ -12,6 +12,7 @@
 ;   +0x08: u64 hist     u32 token history by position
 ;   +0x10: u64 table    per_layer_token_embd.weight (IQ4_NL, 72 B rows) in VRAM
 ;   +0x18: u64 params   u64 mult[4] (+0), off[16] (+32), voc[16] (+160)
+;                       (-DFP8: table = e4m3fn 128 B rows, f32 scale at params + 24 = mult[3])
 ;   +0x20: u32 pos0     position of token 0
 ; Launch: block_x = 64, grid_x = n * 16 * 64 (one wave per (token, head)),
 ;         lds = 0.  tgid: t = tgid >> 4, h = tgid & 15.
@@ -56,6 +57,9 @@ times (256 - 64) db 0
     C4_S_ADDC_U32        35, 11, R_IMM(0)
     C4_S_LOAD_DWORDX2    36, 34, 160
     C4_S_LOAD_DWORDX2    38, 34, 32
+%ifdef FP8
+    C4_S_LOAD_DWORD      43, 10, 24                 ; FP8 table scale (f32, params + 24 = mult[3])
+%endif
     C4_S_MOV_B32_LIT     42, 248044                 ; Q4_PLE_EOS_ID
     C4_S_WAITCNT_LGKMCNT 0
 
@@ -104,14 +108,18 @@ times (256 - 64) db 0
     C4_S_CMP_LG_U32      48, R_IMM(0)
     C4_S_CBRANCH_SCC1    .div
 
-    ; row = r + off[h]; row pointer = table + row * 72
+    ; row = r + off[h]; row pointer = table + row * 72 (-DFP8: row * 128)
     C4_S_ADD_U32         46, 46, 38
     C4_S_ADDC_U32        47, 47, 39
+%ifdef FP8
+    C4_S_LSHL_B64        52, 46, R_IMM(7)
+%else
     C4_S_MOV_B32_LIT     56, 72
     C4_S_MUL_I32         52, 46, 56
     C4_S_MUL_HI_U32      53, 46, 56
     C4_S_MUL_I32         57, 47, 56
     C4_S_ADD_U32         53, 53, 57
+%endif
     C4_S_ADD_U32         58, 8, 52
     C4_S_ADDC_U32        59, 9, 53
     ; dst + t * 8192 + h * 512
@@ -120,6 +128,38 @@ times (256 - 64) db 0
     C4_S_ADD_U32         62, 62, 63
     C4_S_ADD_U32         60, 4, 62
     C4_S_ADDC_U32        61, 5, R_IMM(0)
+%ifdef FP8
+    ; -DFP8: e4m3fn row (128 B), lane = 2 bytes -> dst[2 lane], dst[2 lane + 1]
+    ; x = (b & 0x7F) >= 8 ? f32 bits ((b & 0x7F) << 20) + (120 << 23) : float(b & 7) * 2^-9,
+    ; y = (sign(b) | x) * scale (exact decode, one f32 multiply as the host)
+    C4_S_MOV_B32_LIT     64, 0x3C000000             ; 120 << 23
+    C4_S_MOV_B32_LIT     56, 0x3B000000             ; 2^-9
+    C4_V_LSHLREV_B32     1, R_IMM(1), 0             ; lane * 2
+    C4_GLOBAL_LOAD_USHORT 5, 1, 58, 0, 0
+    C4_V_LSHLREV_B32     16, R_IMM(3), 0            ; lane * 8
+    C4_S_WAITCNT_VMCNT   0
+    C4_V_BFE_U32         7, R_VSRC(5), R_IMM(0), R_IMM(8)
+    C4_V_BFE_U32         8, R_VSRC(5), R_IMM(8), R_IMM(8)
+%macro FP8_DEC 1
+    C4_V_BFE_U32         9, R_VSRC(%1), R_IMM(0), R_IMM(7)
+    C4_V_LSHLREV_B32     10, R_IMM(20), 9
+    C4_V_ADD_U32         10, 64, 10                 ; normal
+    C4_V_CVT_F32_U32     11, R_VSRC(9)
+    C4_V_MUL_F32         11, 56, 11                 ; subnormal / zero
+    C4_V_CMP_LT_U32      R_IMM(7), 9                ; vcc = (b & 0x7F) >= 8
+    C4_HAZ_VALU_SGPR
+    C4_V_CNDMASK_B32     9, R_VSRC(11), 10
+    C4_V_BFE_U32         10, R_VSRC(%1), R_IMM(7), R_IMM(1)
+    C4_V_LSHLREV_B32     10, R_IMM(31), 10
+    C4_V_OR_B32          9, R_VSRC(9), 10
+    C4_V_MUL_F32         %1, 43, 9
+%endmacro
+    FP8_DEC 7
+    FP8_DEC 8
+    C4_GLOBAL_STORE_DWORD 16, 7, 60, 0, 0
+    C4_GLOBAL_STORE_DWORD 16, 8, 60, 4, 0
+    C4_S_ENDPGM
+%else
     C4_S_MOV_B32_LIT     64, 0x0C0C0C00             ; v_perm: upper 3 bytes = 0
 
     ; lane: block b = lane >> 4, j = lane & 15
@@ -159,3 +199,4 @@ times (256 - 64) db 0
     C4_GLOBAL_STORE_DWORD 16, 7, 60, 0, 0           ; dst[b * 32 + j]
     C4_GLOBAL_STORE_DWORD 16, 8, 60, 64, 0          ; dst[b * 32 + 16 + j]
     C4_S_ENDPGM
+%endif

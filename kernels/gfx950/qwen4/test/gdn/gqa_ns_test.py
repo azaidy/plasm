@@ -29,6 +29,11 @@ SCALE = 0x3D800000          # 0.0625
 WS = 0x88000                # ws: counters + M/L + 2 x 32 x 8 KiB partials
 
 
+def bf16(a):     # f32 -> bf16 bits, round to nearest even (the KV cache format)
+    u = np.asarray(a, F32).view(np.uint32).astype(np.uint64)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+
 def cs_nch(L):
     cs = 64 if (L <= 64 or L > 1024) else 32
     return cs, (L + cs - 1) // cs
@@ -80,8 +85,8 @@ def build_check():
             b[off:off + a.nbytes] = a.tobytes()
         put(o_q, rng.normal(0, 1, (16, 256)).astype(F32))
         put(o_g, rng.normal(0, 1, (16, 256)).astype(F32))
-        put(o_k, rng.normal(0, 1, (MS, 2, 256)).astype(F32))
-        put(o_v, rng.normal(0, 1, (MS, 2, 256)).astype(F32))
+        put(o_k, bf16(rng.normal(0, 1, (MS, 2, 256))))
+        put(o_v, bf16(rng.normal(0, 1, (MS, 2, 256))))
         blk.append(bytes(b))
     base = j.blob(b"".join(blk), align=4096)
     meta = []

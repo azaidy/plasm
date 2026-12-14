@@ -16,9 +16,11 @@ times (256 - 64) db 0
 
     C4_S_LOAD_DWORDX8    4, 0, 0                    ; s[4:5]=gated, s[6:7]=key_n, s[8:9]=query_n, s[10:11]=value
     C4_S_WAITCNT_LGKMCNT 0
-%ifdef B8                           ; -DB8 (k_ple_gate_b8.bin): tgid = 4 t + c, t = 0..7 (t >= 4: half 1 at + ACT_H1_OFF)
+%if %isdef(B8) || %isdef(TROWS) ; -DB8 (k_ple_gate_b8.bin): tgid = 4 t + c, t = 0..7 (t >= 4: half 1 at + ACT_H1_OFF);
+                                    ; -DTROWS (k_pf_ple_gate.bin, c = 1 prefill): t = 0..T-1, no halves
     C4_S_LSHR_B32        13, 2, R_IMM(2)            ; t
     C4_S_AND_B32         2, 2, R_IMM(3)             ; c
+%ifdef B8
     C4_S_CMP_LT_U32      13, R_IMM(4)
     C4_S_CBRANCH_SCC1    .b8_h0
     C4_S_SUB_U32         13, 13, R_IMM(4)
@@ -29,6 +31,7 @@ times (256 - 64) db 0
 %assign _r (_r + 2)
 %endrep
 .b8_h0:
+%endif
     C4_S_LSHL_B32        12, 13, R_IMM(13)          ; value + t * 8192
     C4_S_ADD_U32         10, 10, 12
     C4_S_ADDC_U32        11, 11, R_IMM(0)

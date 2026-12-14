@@ -21,7 +21,11 @@ extern kfd_alloc
 extern kfd_print_str
 extern kfd_print_hex64
 
+%ifdef FP8
+%define MAX_TENSORS     2048    ; plasm-fp8.gguf: 1036 tensors
+%else
 %define MAX_TENSORS     1024
+%endif
 %define MAX_META        128
 
 struc GGTensor
@@ -97,8 +101,34 @@ s_ffn_shg:      db '.ffn_gate_shexp.weight',0
 s_ffn_shu:      db '.ffn_up_shexp.weight',0
 s_ffn_shd:      db '.ffn_down_shexp.weight',0
 
+%ifdef FP8
+; plasm-fp8.gguf (one file, conv.py): dense BF16, routed experts F8_E4M3 + F32 block-128
+; scales, token_embd BF16, PLE table F8_E4M3 + per_layer_token_embd.scale
+t_ple_tab:      db 'per_layer_token_embd.weight',0
+t_ple_scale:    db 'per_layer_token_embd.scale',0
+s_ffn_gexp_s:   db '.ffn_gate_exps_s.weight',0
+s_ffn_uexp_s:   db '.ffn_up_exps_s.weight',0
+s_ffn_dexp_s:   db '.ffn_down_exps_s.weight',0
+s_idx_qk:       db '.indexer.qk_proj.weight',0
+s_idx_qn:       db '.indexer.q_norm.weight',0
+s_idx_kn:       db '.indexer.k_norm.weight',0
+m_uploading:    db 'QWEN4-KFD FP8: uploading plasm-fp8.gguf data (BF16 dense + FP8 experts + BF16 token_embd + FP8 PLE table) to VRAM...',10,0
+m_uploaded:     db 'QWEN4-KFD FP8: VRAM upload complete.',10,0
+m_vl_w:         db 'FP8 VRAM layout: weights base 0x',0
+m_vl_wb:        db ' bytes 0x',0
+m_vl_alloc:     db ' (1 GiB chunks: 0x',0
+m_vl_tok:       db ')',10,'  token_embd (BF16) 0x',0
+m_vl_ple:       db 10,'  PLE table (F8_E4M3) 0x',0
+m_vl_out:       db 10,'  output.weight (BF16) 0x',0
+m_vl_dr:        db 10,'  draft head 64K Q4_0 0x',0
+m_vl_rtr:       db 10,'  routers BF16 0x',0
+m_vl_tot:       db 10,'  total weight VRAM bytes 0x',0
+align 4
+f_2m9:          dd 0x3B000000   ; 2^-9 (e4m3fn subnormal step)
+%else
 m_uploading:    db 'QWEN4-KFD: uploading 22.0 GiB weights + token_embd to MI355X VRAM...',10,0
 m_uploaded:     db 'QWEN4-KFD: VRAM upload complete! Shard 2 Engram (11.5 GiB) uploaded to VRAM.',10,0
+%endif
 m_err_gguf:     db 'QWEN4-KFD FATAL: GGUF load error code=0x',0
 m_nl:           db 10,0
 align 4
@@ -126,6 +156,9 @@ global g_mtp_hnorm
 global g_mtp_eh_proj
 global g_mtp_hc_norm
 global g_mtp_hc_down
+%ifdef FP8
+global g_idx_w
+%endif
 global g_mtp_hc_up
 global g_draft_output_q4
 global g_head_split
@@ -153,6 +186,11 @@ g_mtp_eh_proj:      resq 1
 g_mtp_hc_norm:      resq 1
 g_mtp_hc_down:      resq 1
 g_mtp_hc_up:        resq 1
+%ifdef FP8
+g_fp8_data_bytes:   resq 1      ; bytes of the uploaded data region
+g_fp8_router_dev:   resq 1
+g_idx_w:            resq 11 * 3 ; QSA indexer GPU VAs [attn_idx 0..10 = blk 3,7,..,39,40][qk_proj BF16 [640][2048], q_norm F32 [128], k_norm F32 [128]]
+%endif
 
 s1_base:            resq 1
 s1_end:             resq 1
@@ -391,6 +429,10 @@ calc_row_bytes:
     je .q6k
     cmp eax,GGML_TYPE_IQ4_XS
     je .iq4xs
+%ifdef FP8
+    cmp eax,GGML_TYPE_F8_E4M3
+    je .f8
+%endif
     mov rdi,0xDEAD0002
     jmp gg_fatal
 .f32:
@@ -401,6 +443,11 @@ calc_row_bytes:
     mov eax,ecx
     shl rax,1
     ret
+%ifdef FP8
+.f8:
+    mov eax,ecx
+    ret
+%endif
 .q8:
     mov eax,ecx
     shr eax,5
@@ -616,6 +663,42 @@ qwen4_load_models:
     mov ecx,16
     rep movsq
 
+%ifdef FP8
+    ; 2. One file: upload the whole data region (59.3 GB) to VRAM; token_embd
+    ;    and the PLE table are inside it (the host mmap stays for the host lookups)
+    lea rdi,[m_uploading]
+    call kfd_print_str
+    mov rdi,[s1_end]
+    sub rdi,[s1_data]
+    mov [g_fp8_data_bytes],rdi
+    mov rsi,[s1_data]
+    call alloc_vram_chunks
+    mov [g_vram_weights],rax
+    lea rdi,[t_tok_embd]
+    call gg_find_tensor_req
+    mov rdx,[rax+GGTensor.offset]
+    mov rcx,[s1_data]
+    add rcx,rdx
+    mov [g_tok_embd_host],rcx
+    add rdx,[g_vram_weights]
+    mov [g_tok_embd_dev],rdx
+    lea rdi,[t_ple_tab]
+    call gg_find_tensor_req
+    mov rdx,[rax+GGTensor.offset]
+    mov rcx,[s1_data]
+    add rcx,rdx
+    mov [g_ple_table_host],rcx
+    add rdx,[g_vram_weights]
+    mov [g_ple_table_dev],rdx
+    lea rdi,[t_ple_scale]
+    call gg_find_tensor_req
+    mov rdx,[rax+GGTensor.offset]
+    add rdx,[s1_data]
+    mov eax,[rdx]
+    mov [ple_mult+24],rax       ; f32 scale -> k_ple_lookup params + 24 (mult[3], unused)
+    lea rdi,[m_uploaded]
+    call kfd_print_str
+%else
     ; 2. Upload size = end of token_embd.weight (last tensor of shard 1, Q5_K
     ;    248320 x 1408 B): the decode loop embeds tokens on the GPU
     lea rdi,[t_tok_embd]
@@ -651,6 +734,7 @@ qwen4_load_models:
 
     lea rdi,[m_uploaded]
     call kfd_print_str
+%endif
 
     ; 4. Resolve global tensor GPU VAs
     mov r12,[g_vram_weights]
@@ -735,6 +819,23 @@ qwen4_load_models:
     RESOLVE_BLK s_attn_o,    Q4Layer.attn_out
     RESOLVE_BLK s_attn_qn,   Q4Layer.attn_q_norm
     RESOLVE_BLK s_attn_kn,   Q4Layer.attn_k_norm
+%ifdef FP8
+%macro RESOLVE_IDX 2            ; suffix, byte offset in g_idx_w[attn_idx]
+    mov edi,r13d
+    lea rsi,[%1]
+    call build_blk_name
+    call gg_find_tensor_req
+    mov rdx,[rax+GGTensor.offset]
+    add rdx,r12
+    lea eax,[r15d-1]
+    imul eax,eax,24
+    lea rcx,[g_idx_w]
+    mov [rcx+rax+%2],rdx
+%endmacro
+    RESOLVE_IDX s_idx_qk, 0
+    RESOLVE_IDX s_idx_qn, 8
+    RESOLVE_IDX s_idx_kn, 16
+%endif
 
 .do_moe:
     RESOLVE_BLK s_ffn_ginp,  Q4Layer.ffn_gate_inp
@@ -794,6 +895,11 @@ qwen4_load_models:
     pop rdx
     imul rax,rdx
     mov [rbx+Q4Layer.stride_down_exp],rax
+%ifdef FP8
+    RESOLVE_BLK s_ffn_gexp_s, Q4Layer.ffn_gate_exps_s
+    RESOLVE_BLK s_ffn_uexp_s, Q4Layer.ffn_up_exps_s
+    RESOLVE_BLK s_ffn_dexp_s, Q4Layer.ffn_down_exps_s
+%endif
 
     add rbx,Q4Layer_size
     inc r13d
@@ -814,7 +920,12 @@ qwen4_load_models:
     add rsi,[s1_data]
     mov rdi,[g_draft_output_q4]
     mov rcx,(65536 * 64)
+%ifdef FP8
+    call repack_bf16_to_q4      ; draft only; the target head stays BF16 (g_output_w)
+    jmp .rp_skip                ; dense weights stay BF16 in place: no Q4_0 repack
+%else
     call repack_q8_to_q4
+%endif
 
     ; 6b. Repack heavy Q8_0 trunk projections + output.weight -> Q4_0 (-956.5 MB/step DRAM!)
     ;     Keep hc_* at Q8_0 for peak MTP=3 draft acceptance!
@@ -898,6 +1009,9 @@ qwen4_load_models:
     dec ebx
     jnz .os_row
 .out_done:
+%ifdef FP8
+.rp_skip:
+%endif
 
     ; 7. Convert all 41 MoE routers (blk.0..40.ffn_gate_inp.weight: 256x2048 F32 -> BF16, 41 MiB)
     mov rdi,(41 * 256 * 2048 * 2)
@@ -906,6 +1020,9 @@ qwen4_load_models:
     test rax,rax
     jz .bad_vram
     mov r14,rax                 ; dst BF16 base in VRAM
+%ifdef FP8
+    mov [g_fp8_router_dev],rax
+%endif
 
     xor r13d,r13d               ; il = 0..40
     lea rbx,[g_layers]
@@ -930,6 +1047,31 @@ qwen4_load_models:
     inc r13d
     cmp r13d,(Q4_N_LAYER + 1)
     jb .rtr_lp
+%ifdef FP8
+    ; VRAM layout of the FP8 build (weights region in 1 GiB chunks + draft head + routers)
+%macro VL_PR 2                  ; message, qword value
+    lea rdi,[%1]
+    call kfd_print_str
+    mov rdi,%2
+    call kfd_print_hex64
+%endmacro
+    VL_PR m_vl_w,   [g_vram_weights]
+    VL_PR m_vl_wb,  [g_fp8_data_bytes]
+    mov rax,[g_fp8_data_bytes]
+    add rax,0x3FFFFFFF
+    and rax,-0x40000000
+    mov r15,rax                 ; weights region rounded up to 1 GiB chunks
+    VL_PR m_vl_alloc, r15
+    VL_PR m_vl_tok, [g_tok_embd_dev]
+    VL_PR m_vl_ple, [g_ple_table_dev]
+    VL_PR m_vl_out, [g_output_w]
+    VL_PR m_vl_dr,  [g_draft_output_q4]
+    VL_PR m_vl_rtr, [g_fp8_router_dev]
+    add r15,0x4800000 + 41 * 256 * 2048 * 2
+    VL_PR m_vl_tot, r15
+    lea rdi,[m_nl]
+    call kfd_print_str
+%endif
 
     xor eax,eax
     pop r15
@@ -1028,6 +1170,80 @@ repack_q8_to_q4:
     dec rcx
     jnz .q4_blk
     ret
+
+%ifdef FP8
+; ============================================================================
+; repack_bf16_to_q4(rsi = src_bf16, rdi = dst_q4_0, rcx = n_blocks)
+; FP8 build, 64K draft head: 32 BF16 -> one 18-byte Q4_0 block, same scheme as
+; repack_q8_to_q4 (d = amax / 7, q = clamp(round(x * 7 / amax) + 8, 0, 15)).
+; ============================================================================
+repack_bf16_to_q4:
+.blk:
+    vxorps xmm2,xmm2,xmm2       ; amax
+    xor r8d,r8d
+.amax:
+    movzx eax,word [rsi+r8*2]
+    shl eax,16
+    and eax,0x7FFFFFFF
+    vmovd xmm3,eax
+    vmaxss xmm2,xmm2,xmm3
+    inc r8d
+    cmp r8d,32
+    jb .amax
+    vxorps xmm3,xmm3,xmm3
+    vucomiss xmm2,xmm3
+    je .zero
+    vmulss xmm0,xmm2,[f_inv_7]
+    vcvtps2ph xmm0,xmm0,0
+    vmovd edx,xmm0
+    mov [rdi],dx
+    vmovss xmm1,[f_7_0]
+    vdivss xmm1,xmm1,xmm2
+    xor r8d,r8d
+.pack:
+    movzx eax,word [rsi+r8*2]
+    shl eax,16
+    vmovd xmm3,eax
+    vmulss xmm3,xmm3,xmm1
+    vcvtss2si edx,xmm3
+    add edx,8
+    xor r9d,r9d
+    cmp edx,0
+    cmovl edx,r9d
+    mov r9d,15
+    cmp edx,15
+    cmovg edx,r9d
+    movzx eax,word [rsi+r8*2+32]
+    shl eax,16
+    vmovd xmm3,eax
+    vmulss xmm3,xmm3,xmm1
+    vcvtss2si r10d,xmm3
+    add r10d,8
+    xor r9d,r9d
+    cmp r10d,0
+    cmovl r10d,r9d
+    mov r9d,15
+    cmp r10d,15
+    cmovg r10d,r9d
+    shl r10d,4
+    or edx,r10d
+    mov [rdi+2+r8],dl
+    inc r8d
+    cmp r8d,16
+    jb .pack
+    jmp .next
+.zero:
+    mov word [rdi],0
+    mov rax,0x8888888888888888
+    mov [rdi+2],rax
+    mov [rdi+10],rax
+.next:
+    add rsi,64
+    add rdi,18
+    dec rcx
+    jnz .blk
+    ret
+%endif
 
 ; ============================================================================
 ; repack_q5k_to_q4(rsi = src_q5k, rdi = dst_q4_0, rcx = n_sblks)
@@ -1222,6 +1438,21 @@ repack_q5k_to_q4:
 ; qwen4_embed_token(edi = tok_id, rsi = dst_f32_2048)
 ; Dequantizes row `tok_id` of Q5_K token_embd.weight (8 super-blocks = 1408B)
 ; ============================================================================
+%ifdef FP8
+qwen4_embed_token:              ; FP8 build: BF16 row (4096 B) -> f32 (exact, = k_tok_embed -DFP8)
+    mov eax,edi
+    shl rax,12
+    add rax,[g_tok_embd_host]
+    xor ecx,ecx
+.lp:
+    movzx edx,word [rax+rcx*2]
+    shl edx,16
+    mov [rsi+rcx*4],edx
+    inc ecx
+    cmp ecx,Q4_N_EMBD
+    jb .lp
+    ret
+%else
 qwen4_embed_token:
     push rbx
     push r12
@@ -1347,6 +1578,7 @@ qwen4_embed_token:
     shl esi,4
     or edx,esi
     ret
+%endif
 
 ; ============================================================================
 ; qwen4_ple_lookup(rdi = tok_history_u32_ptr, esi = pos, rdx = dst_f32_2048)
@@ -1406,6 +1638,37 @@ qwen4_ple_lookup:
     xor edx,edx
     div qword [ple_voc+r15*8]   ; rdx = mixed % vocab[h]
     add rdx,[ple_off+r15*8]     ; rdx = row_idx
+%ifdef FP8
+    ; e4m3fn row (128 B) -> 128 f32 = decode(b) * scale (= k_ple_lookup -DFP8)
+    shl rdx,7
+    add rdx,[g_ple_table_host]
+    vmovss xmm0,[ple_mult+24]   ; scale
+    xor ebx,ebx
+.f8_lp:
+    movzx eax,byte [rdx+rbx]
+    mov esi,eax
+    and esi,0x7F
+    cmp esi,8
+    jb .f8_sub
+    shl esi,20
+    add esi,(120 << 23)
+    jmp .f8_sign
+.f8_sub:
+    vcvtsi2ss xmm1,xmm1,esi
+    vmulss xmm1,xmm1,[f_2m9]
+    vmovd esi,xmm1
+.f8_sign:
+    and eax,0x80
+    shl eax,24
+    or esi,eax
+    vmovd xmm1,esi
+    vmulss xmm1,xmm1,xmm0
+    vmovss [r12+rbx*4],xmm1
+    inc ebx
+    cmp ebx,128
+    jb .f8_lp
+    add r12,512
+%else
     imul rdx,rdx,72             ; 72 bytes per IQ4_NL row (4 blocks * 18B)
     add rdx,[g_ple_table_host]  ; rdx = src row ptr
 
@@ -1440,6 +1703,7 @@ qwen4_ple_lookup:
     add r12,128                 ; 32 floats
     dec ecx
     jnz .blk_lp
+%endif
 
     inc r15d
     cmp r15d,16

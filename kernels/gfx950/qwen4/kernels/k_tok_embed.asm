@@ -9,6 +9,7 @@
 ;   +0x00: u64 dst       f32[n][2048]
 ;   +0x08: u64 tok       u32[n] (device token ids, e.g. token history + pos * 4)
 ;   +0x10: u64 table     token_embd.weight (Q5_K, 1408 B per row) in VRAM
+;                        (-DFP8: BF16, 4096 B per row, y = bf16 << 16)
 ;   +0x18: u64 hc_dst    0 = none; else also res_hc[n][4][2048] (4 copies, as k_init_hc)
 ;   +0x20: u64 tok_copy  0 = none; else u32[n] copy of the token ids (system scope)
 ; Launch: block_x = 256, grid_x = n * 2048 (WG = one 256-element super-block),
@@ -32,12 +33,19 @@ times (256 - 64) db 0
     C4_S_LOAD_DWORD      17, 6, 0                   ; token id
     C4_S_WAITCNT_LGKMCNT 0
 
+%ifdef FP8                                          ; -DFP8: BF16 table, 4096 B per row
+    C4_S_LSHL_B32        18, 17, R_IMM(12)          ; tok * 4096
+    C4_S_LSHL_B32        19, 15, R_IMM(9)           ; sb * 512
+%else
     C4_S_MUL_I32_LIT     18, 17, 1408               ; tok * 1408
     C4_S_MUL_I32_LIT     19, 15, 176                ; sb * 176
+%endif
     C4_S_ADD_U32         18, 18, 19
     C4_S_ADD_U32         8, 8, 18
     C4_S_ADDC_U32        9, 9, R_IMM(0)             ; s[8:9] = super-block
+%ifndef FP8
     C4_S_LOAD_DWORD      20, 8, 0                   ; d | dmin << 16
+%endif
 
     C4_S_LSHL_B32        21, 14, R_IMM(13)          ; t * 8192
     C4_S_LSHL_B32        22, 15, R_IMM(10)          ; sb * 1024
@@ -45,6 +53,13 @@ times (256 - 64) db 0
     C4_S_ADD_U32         4, 4, 21
     C4_S_ADDC_U32        5, 5, R_IMM(0)             ; s[4:5] = dst row part
 
+%ifdef FP8                                          ; y = f32(bf16) (exact)
+    C4_V_LSHLREV_B32     1, R_IMM(1), 0             ; e * 2
+    C4_GLOBAL_LOAD_USHORT 16, 1, 8, 0, 0
+    C4_V_LSHLREV_B32     18, R_IMM(2), 0            ; e * 4
+    C4_S_WAITCNT_VMCNT   0
+    C4_V_LSHLREV_B32     16, R_IMM(16), 16
+%else
     ; v0 = e (0..255): j = e >> 5, l = e & 31, qs offset = (e >> 6) * 32 + l
     C4_V_LSHRREV_B32     1, R_IMM(5), 0             ; j
     C4_V_AND_B32         2, R_IMM(31), 0            ; l
@@ -94,6 +109,7 @@ times (256 - 64) db 0
     C4_V_CVT_F32_I32     16, R_VSRC(16)
     C4_V_MUL_F32         16, R_VSRC(16), 11         ; q * (sc * d)
     C4_V_SUB_F32         16, R_VSRC(16), 12         ; - m * dmin
+%endif
     C4_GLOBAL_STORE_DWORD 18, 16, 4, 0, 0
 
     ; optional broadcast into res_hc (4 streams, as k_init_hc)

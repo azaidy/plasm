@@ -25,7 +25,11 @@ s_im_start:     db '<|im_start|>'
 s_im_end:       db '<|im_end|>'
 s_think:        db '<think>'
 s_think_end:    db '</think>'
+%ifdef EFFORT_HIGH          ; chat template default (reasoning_effort=high): ...assistant\n<think>
+s_sys_hdr:      db 'system',10,'Reasoning effort is set to high.',0
+%else
 s_sys_hdr:      db 'system',10,'Reasoning effort is set to off.',0
+%endif
 s_user_nl:      db 'user',10,0
 s_asst_nl:      db 'assistant',10,0
 s_nl_only:      db 10,0
@@ -489,8 +493,10 @@ tok_encode_chat_prompt:
     call encode_text_zstr
     mov eax,[g_tok_think]
     stosd
+%ifndef EFFORT_HIGH
     mov eax,[g_tok_think_end]
     stosd
+%endif
 
     mov rax,rdi
     sub rax,rbx

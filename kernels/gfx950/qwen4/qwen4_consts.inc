@@ -20,6 +20,7 @@
 %define GGML_TYPE_IQ4_NL        20
 %define GGML_TYPE_IQ4_XS        23
 %define GGML_TYPE_BF16          30
+%define GGML_TYPE_F8_E4M3       43          ; raw e4m3fn bytes (gguf-py F8_E4M3), FP8 build only
 
 ; --- Qwen4-35B-A3B Fixed Architecture Dimensions ---
 %define Q4_N_LAYER              40
@@ -32,7 +33,9 @@
 %define Q4_N_HEAD_KV            2
 %define Q4_HEAD_DIM             256
 %define Q4_ROPE_DIM             64
+%ifndef Q4_MAX_SEQ                  ; make MAX_SEQ=4096|8192: -DQ4_MAX_SEQ (c = 1, MTP_K = 3 only)
 %define Q4_MAX_SEQ              2048
+%endif
 %define Q4_SSM_D_CONV           4
 %define Q4_SSM_D_STATE          128
 %define Q4_SSM_N_K_HEADS        16
@@ -91,7 +94,15 @@ struc Q4Layer
     .stride_up_exp:         resq 1      ; +0xC0 bytes per expert slice
     .stride_down_exp:       resq 1      ; +0xC8 bytes per expert slice
     .state_idx:             resd 1      ; +0xD0 index into GDN (0..29) or KV (0..9) cache
+%ifdef FP8
+    .pad0:                  resd 1      ; +0xD4
+    .ffn_gate_exps_s:       resq 1      ; +0xD8 F32 block-128 scales [256][4][16] (s(e, r/128, c/128))
+    .ffn_up_exps_s:         resq 1      ; +0xE0 F32 [256][4][16]
+    .ffn_down_exps_s:       resq 1      ; +0xE8 F32 [256][16][4]
+    .pad:                   resb 16     ; pad to 256 bytes
+%else
     .pad:                   resb 44     ; pad to 256 bytes
+%endif
 endstruc
 
 ; --- Speculative MTP Configuration (override with -DMTP_K=3|4|5) ---
@@ -107,8 +118,8 @@ endstruc
 %define ST_GDN_STATE        0x00000000  ; +0x0000000: 30 * 32 * 128 * 128 * 4 = 60 MiB
 %define ST_GDN_CONV         0x03C00000  ; +0x3C00000: 30 * 3 * 8192 * 4       = 2.88 MiB
 %define ST_PLE_CONV         0x03F00000  ; +0x3F00000: 9 * 8192 * 4            = 288 KiB
-%define ST_KV_K             0x1C000000  ; 11 * 2048 * 2 * 256 * 4 = 44 MiB (10 trunk + 1 MTP)
-%define ST_KV_V             0x1EC00000  ; 11 * 2048 * 2 * 256 * 4 = 44 MiB
+%define ST_KV_K             0x1C000000  ; bf16: 11 * 2048 * 2 * 256 * 2 = 22 MiB (10 trunk + 1 MTP)
+%define ST_KV_V             0x1EC00000  ; bf16: 22 MiB
 
 ; Activation scratch buffers (starting at +0x22000000, sized for up to B=6 batch!)
 %define ACT_RES_HC          0x22000000  ; float[6 * 8192]   (192 KiB)
@@ -188,6 +199,28 @@ endstruc
 %define ST_GROUP1           0x2C000000
 %define ACT_H1_OFF          0x2A000000  ; half 1 activations: 0x4C000000 .. 0x4D000000
 %define ST_TOTAL_SIZE       0x4D000000
+%endif
+; KV cache: [layer][pos][2][256] bf16, 1 << Q4_KV_SHIFT bytes per layer (11 layers)
+%if Q4_MAX_SEQ == 2048
+%define Q4_KV_SHIFT         21
+%elif Q4_MAX_SEQ == 4096 || Q4_MAX_SEQ == 8192
+%if B_VERIFY != 4 || %isdef(N_SEQ) || %isdef(DRAFT_DF2)
+%error "Q4_MAX_SEQ > 2048: c = 1 MTP_K = 3 build only"
+%endif
+%if Q4_MAX_SEQ == 8192
+%define Q4_KV_SHIFT         23
+%else
+%define Q4_KV_SHIFT         22
+%endif
+%undef ST_KV_V
+%undef ACT_TOK_HIST
+%undef ST_TOTAL_SIZE
+; K stays at 0x1C000000 (11 x 8 MiB ends at 0x21800000), V after group 1
+%define ST_KV_V             0x34000000
+%define ACT_TOK_HIST        0x23080000  ; u32[Q4_MAX_SEQ] (32 KiB)
+%define ST_TOTAL_SIZE       (ST_KV_V + 11 * (1 << Q4_KV_SHIFT))
+%else
+%error "Q4_MAX_SEQ must be 2048, 4096 or 8192"
 %endif
 
 ; --- Executable Kernel & Kernarg GTT Arena (256 KiB = 0x40000) ---
@@ -299,6 +332,27 @@ endstruc
 %define KSLOT_GEMV_Q8_B8_FAST   0x76000     ; 4 KiB (B = 8 verify: k_gemv_q8_b4_fast.asm -DB8, 1.9 KiB)
 %define KSLOT_GEMV_BF16_B8      0x77000     ; 8 KiB (B = 8 verify: k_gemv_bf16.asm -DB8, 4.6 KiB)
 %endif
+%ifdef FP8                      ; FP8 round (fp8/brief.md): bigger code arena for the FP8 / sampling kernels
+%define FP8_OR_SAMPLING
+%elifdef SAMPLING
+%define FP8_OR_SAMPLING
+%endif
+%ifdef FP8_OR_SAMPLING
+%undef KSLOT_CODE_SIZE
+%define KSLOT_CODE_SIZE         0xD8000     ; ranges: main 0x8C000, B 0x90000, C 0xA0000, A 0xA8000, D 0xAC000, F 0xB0000, H 0xC8000
+%endif
+%ifdef FP8                      ; 0x90000-0x9FFFF: BF16 dense kernels
+%define KSLOT_BFX_B4            0x90000     ; 8 KiB (k_gemv_bf16x: BF16 GEMV, B = 4, 7.4 KiB)
+%define KSLOT_BFX_KS            0x92000     ; 4 KiB (k_gemv_bf16x -DKS: B = 4, K = 512, 3.7 KiB)
+%define KSLOT_HC_DN_BF16        0x95000     ; 4 KiB (k_hc_dn_b4 -DBF16, 2.0 KiB)
+%define KSLOT_HC_UP_BF16        0x96000     ; 4 KiB (k_hc_up_c8_b4 -DBF16, 2.8 KiB)
+%define KSLOT_GDN_NG_F32        0x97000     ; 4 KiB (k_gdn_norm_gate_q8 -DF32OUT, 0.4 KiB)
+%define KSLOT_DELTA128_F32      0x98000     ; 4 KiB (k_delta128 -DF32OUT: B = 1 forward_token GDN, 1.2 KiB)
+%define KSLOT_HC_NORM_8K        0x99000     ; 4 KiB (k_hc_norm -DD8K: FP8 MTP pre_fc_norm_hidden, 1 x 8192, 2.6 KiB)
+%endif
+%ifdef SAMPLING
+%define KSLOT_SAMPLE            0xAC000     ; 16 KiB (0xAC000-0xAFFFF: k_sample, 5.5 KiB)
+%endif
 %define KSLOT_KERNARG           0x4B000
 %define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
 %define KSLOT_KERNARG_STRIDE 128
@@ -330,4 +384,24 @@ endstruc
 %ifndef NS_BASE
 %define NS_BASE             0           ; sequence s uses the synthetic prompt of s + NS_BASE
 %endif
+%endif
+%ifdef FP8
+%define KSLOT_MOE_GU_FP8        0xA0000     ; 8 KiB (0xA0000-0xA7FFF): k_moe_gu_fp8, 4 KiB
+%define KSLOT_MOE_DN_FP8        0xA2000     ; 8 KiB: k_moe_dn_fp8, 4.9 KiB
+%define KSLOT_MOE_GGU_FP8       0xA4000     ; 12 KiB: k_moe_ggu_fp8 (grouped prefill), 9.3 KiB
+%define KSLOT_MOE_GDN_FP8       0xA7000     ; 4 KiB: k_moe_gdn_fp8 (grouped prefill), 3.8 KiB
+%endif
+%if %isdef(FP8) && Q4_MAX_SEQ > 2048    ; QSA indexer (0xC8000-0xD7FFF)
+%define QSA_IDX
+%define KSLOT_QK_NORM_ROPE_IDX  0xC8000     ; 4 KiB: k_qk_norm_rope -DIDX (2.9 KiB)
+%define KSLOT_IDX_SELECT        0xC9000     ; 8 KiB: k_idx_select (4.2 KiB)
+%define KSLOT_GQA_IDX           0xCB000     ; 12 KiB: k_gqa_gate_fast -DLONG -DIDX (8.0 KiB)
+%define IDX_LAYER           0x23100000  ; [11 attn layers] x 0x41000: fp8 KC [2048][128], bf16 raw-K ring [16][128] at +0x40000
+%define IDX_LAYER_STRIDE    0x41000
+%define IDX_QK              0x233D0000  ; f32 [4][640] index q / k projection
+%define IDX_Q               0x233D4000  ; fp8 [4][4][128] index q; f32 inv_freq[32] at +0x800 (host, init)
+%define IDX_WS              0x233D8000  ; f32 [4][2048] block scores; u32 [4] counters at +0x8000 (zero at init)
+%define IDX_MASK            0x233E1000  ; [4][512 B] block masks (verify / prefill)
+%define IDX_MASK_MTP        0x233E1800  ; [512 B] MTP draft 1 mask (drafts 2, 3 reuse it)
+%define IDX_SPARSE_POS      2051        ; first position with (p + 1) / 4 > 512 blocks
 %endif

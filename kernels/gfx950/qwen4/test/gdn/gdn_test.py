@@ -11,6 +11,7 @@ Job d: k_delta128 (3 chained steps), k_delta128_b4, k_delta128_b6 (n_tok 6 and 5
 References are numpy float64, written from the gfx1201 kernel semantics.
 Launch shapes are the gfx950 shapes (see notes/gdn.md).
 """
+import os
 import pickle
 import sys
 from pathlib import Path
@@ -26,7 +27,18 @@ F32 = np.float32
 
 
 def kbin(name):
+    if name in ("k_qk_norm_rope", "k_gqa_gate_fast"):    # B8=1: the -DB8 builds (tok < 4 = half 0)
+        name += "_b8" * (os.environ.get("B8") == "1")
     return (KB / f"{name}.bin").read_bytes()
+
+
+def bf16(a):     # f32 -> bf16 bits, round to nearest even (the KV cache format)
+    u = np.asarray(a, F32).view(np.uint32).astype(np.uint64)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def bf16f(b):    # bf16 bits -> f32
+    return (np.asarray(b).astype(np.uint32) << 16).view(F32)
 
 
 def sig(x):
@@ -228,7 +240,7 @@ def build_a():
         vin = rng.normal(0, 2, (B, 2, 256)).astype(F32)
         qo, go = j.buf(B * 16 * 256 * 4), j.buf(B * 16 * 256 * 4)
         qfo, kio, vio = j.buf(qfull), j.buf(kin), j.buf(vin)
-        kco, vco = j.buf(MS * 2 * 256 * 4), j.buf(MS * 2 * 256 * 4)
+        kco, vco = j.buf(MS * 2 * 256 * 2), j.buf(MS * 2 * 256 * 2)
         ka = (Kernarg().ptr(qo).ptr(go).ptr(qfo).ptr(kio).ptr(vio).ptr(kco).ptr(vco)
               .ptr(qno).ptr(kno).u32(pos).u32(LOG2_THETA))
         grid = 18 * 256 if B == 1 else B * 32 * 256
@@ -252,6 +264,7 @@ def build_a():
     Kc = rng.normal(0, 1, (MS, 2, 256)).astype(F32)
     Vc = rng.normal(0, 1, (MS, 2, 256)).astype(F32)
     kco, vco = j.buf(Kc), j.buf(Vc)
+    kcb, vcb = j.buf(bf16(Kc)), j.buf(bf16(Vc))    # k_gqa_gate_fast: bf16 KV
     gws = j.buf(0x8000 + 6 * 2 * 32 * 8192)
     meta["gqa"] = []
     ref["gqa"] = []
@@ -265,7 +278,8 @@ def build_a():
         Qo, Go = j.buf(Q), j.buf(G)
         Oo = j.buf(B * 16 * 256 * 4)
         Q8o = j.buf(B * 16 * 320) if q8 else 0
-        ka = Kernarg().ptr(Oo).ptr(Qo).ptr(kco).ptr(vco).ptr(Go).u32(L).u32(0x3D800000)
+        kv = (kcb, vcb) if kern == kgf else (kco, vco)
+        ka = Kernarg().ptr(Oo).ptr(Qo).ptr(kv[0]).ptr(kv[1]).ptr(Go).u32(L).u32(0x3D800000)
         if q8:
             ka.ptr(Q8o)
         elif kern == kgf:
@@ -277,7 +291,8 @@ def build_a():
         else:
             j.launch(kern, ka, grid_x=B * 16 * 64, block_x=64, lds=1024)
         meta["gqa"].append({"name": name, "B": B, "L": L, "q8": q8, "out": Oo, "q8o": Q8o})
-        ref["gqa"].append(ref_gqa(Q.astype(np.float64), Kc.astype(np.float64), Vc.astype(np.float64),
+        Kr, Vr = (bf16f(bf16(Kc)), bf16f(bf16(Vc))) if kern == kgf else (Kc, Vc)
+        ref["gqa"].append(ref_gqa(Q.astype(np.float64), Kr.astype(np.float64), Vr.astype(np.float64),
                                   G.astype(np.float64), L, B))
     return j, meta, ref
 
@@ -307,8 +322,12 @@ def check_a(out, meta, ref):
         ok &= f32_check("Q_out (norm+rope)", Job.view(out, m["q"], F32, B * 4096), rq, 5e-4, 5e-4)
         f32_check("Q_out vs fp32-angle ref (diag)", Job.view(out, m["q"], F32, B * 4096), rq32, 5e-4, 5e-4)
         ok &= f32_check("gate_out", Job.view(out, m["g"], F32, B * 4096), rg, 0, 0)
-        ok &= f32_check("K_cache (all rows)", Job.view(out, m["kc"], F32, 2048 * 512), rk, 5e-4, 5e-4)
-        ok &= f32_check("V_cache (all rows)", Job.view(out, m["vc"], F32, 2048 * 512), rv, 0, 0)
+        kc = bf16f(Job.view(out, m["kc"], np.uint16, 2048 * 512))
+        rkb = bf16f(bf16(rk.ravel()))
+        print(f"  K_cache bf16 bitwise equal to RNE(ref): {np.mean((kc == rkb)[rkb != 0]) * 100:.3f} % (written rows)")
+        ok &= f32_check("K_cache bf16 (<= 1 ulp of RNE(ref))", kc, rkb, 5e-4, 2 ** -7)
+        ok &= f32_check("V_cache bf16 (bitwise RNE)", bf16f(Job.view(out, m["vc"], np.uint16, 2048 * 512)),
+                        bf16f(bf16(rv.ravel())), 0, 0)
     for m, r in zip(meta["gqa"], ref["gqa"]):
         B, L = m["B"], m["L"]
         print(f"{m['name']} (B={B}, seq_len={L}..{L + B - 1}{', Q8_1 out' if m['q8'] else ''})")
@@ -438,7 +457,7 @@ JOBS = {"a": (build_a, check_a), "d": (build_d, check_d)}
 
 def main():
     mode, which = sys.argv[1], sys.argv[2]
-    d = HERE / "jobs" / f"gdn_{which}"
+    d = HERE / "jobs" / (f"gdn_{which}" + "_b8" * (os.environ.get("B8") == "1"))
     b, c = JOBS[which]
     if mode == "build":
         j, meta, ref = b()

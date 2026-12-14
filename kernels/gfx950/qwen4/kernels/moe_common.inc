@@ -81,3 +81,60 @@
 %%h0:
 %endif
 %endmacro
+
+; FP8 MoE (k_moe_*_fp8): quantize staged item %1 (4 f32 per lane in
+; v[%2 + 4 %1 ..], one 32-lane half = one 128-group): f32 -> bf16 (RNE) ->
+; s = max(amax, 1e-10) * (1/448), q = e4m3(clamp(x * rcp(s), +-448)).
+; Skips to %3 when %1 >= s[%4] (items per lane). SGPRs s[%5 .. %5 + 6] =
+; 0x7FFF, 0xFFFF0000, 0x7FFFFFFF, 1e-10, 1/448, 448, -448. LDS: fp8 bytes at
+; v%6 + %8 (4 per lane), scale at v%7 + %9 (lanes with s[%10:%10+1] set; s[%11:]
+; saves EXEC); then v%6 += s%12, v%7 += s%13. Temps v8..v11.
+%macro FP8_QX 13
+%assign %%x ((%2) + 4 * (%1))
+    C4_S_CMP_LE_U32      %4, R_IMM(%1)
+    C4_S_CBRANCH_SCC1    %3
+%assign %%i 0
+%rep 4
+    C4_V_BFE_U32         8, R_VSRC(%%x + %%i), R_IMM(16), R_IMM(1)
+    C4_V_ADD3_U32        (%%x + %%i), R_VSRC(%%x + %%i), (%5), R_VSRC(8)
+    C4_V_AND_B32         (%%x + %%i), ((%5) + 1), (%%x + %%i)
+%assign %%i (%%i + 1)
+%endrep
+    C4_V_AND_B32         8, ((%5) + 2), %%x
+    C4_V_AND_B32         9, ((%5) + 2), (%%x + 1)
+    C4_V_AND_B32         10, ((%5) + 2), (%%x + 2)
+    C4_V_AND_B32         11, ((%5) + 2), (%%x + 3)
+    C4_V_MAX3_F32        8, R_VSRC(8), R_VSRC(9), R_VSRC(10)
+    C4_V_MAX_F32         8, R_VSRC(11), 8
+    C4_HALF32_RED        C4_RED_MAX_F32, 8, 9
+    C4_V_MAX_F32         8, ((%5) + 3), 8
+    C4_V_MUL_F32         8, ((%5) + 4), 8
+    C4_V_RCP_F32         9, R_VSRC(8)
+    C4_HAZ_TRANS
+%assign %%i 0
+%rep 4
+    C4_V_MUL_F32         (%%x + %%i), R_VSRC(9), (%%x + %%i)
+    C4_V_MIN_F32         (%%x + %%i), ((%5) + 5), (%%x + %%i)
+    C4_V_MAX_F32         (%%x + %%i), ((%5) + 6), (%%x + %%i)
+%assign %%i (%%i + 1)
+%endrep
+    C4_V_CVT_PK_FP8_F32  10, R_VSRC(%%x), R_VSRC(%%x + 1), 0
+    C4_V_CVT_PK_FP8_F32  10, R_VSRC(%%x + 2), R_VSRC(%%x + 3), 1
+    C4_DS_WRITE_B32      %6, 10, %8
+    C4_S_AND_SAVEEXEC_B64 %11, %10
+    C4_DS_WRITE_B32      %7, 8, %9
+    C4_S_MOV_B64         S_EXEC, %11
+    C4_V_ADD_U32         %6, %12, %6
+    C4_V_ADD_U32         %7, %13, %7
+    C4_HAZ_EXEC_DPP
+%endmacro
+; constants for FP8_QX at s[%1 .. %1 + 6]
+%macro FP8_QX_CONST 1
+    C4_S_MOV_B32_LIT     (%1), 0x7FFF
+    C4_S_MOV_B32_LIT     ((%1) + 1), 0xFFFF0000
+    C4_S_MOV_B32_LIT     ((%1) + 2), 0x7FFFFFFF
+    C4_S_MOV_B32_LIT     ((%1) + 3), 0x2EDBE6FF     ; 1e-10
+    C4_S_MOV_B32_LIT     ((%1) + 4), 0x3B124925     ; 1/448
+    C4_S_MOV_B32_LIT     ((%1) + 5), 0x43E00000     ; 448
+    C4_S_MOV_B32_LIT     ((%1) + 6), 0xC3E00000     ; -448
+%endmacro

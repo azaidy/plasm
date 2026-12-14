@@ -20,6 +20,8 @@
 ;     their copies lose every tie to the real row (higher index).
 ;   - -DHEAD_SPLIT (PLASM_HEAD_LAYOUT=split): W = [M*64 x 16 B qs] + [M*64 x 2 B d];
 ;     qs of row r at W + r*1024 (16-B aligned), d at W + M*1024 + r*128.
+;   - -DSMP (SAMPLING builds, k_sample): also stores the logits f32[tok][M] at the
+;     u64 kernarg +0x30 (kernarg 56 B); partials unchanged.
 ;
 ; Kernarg (48B, unchanged):
 ;   +0x00: u64 partials_val  (f32[4 * n_chunks], stride n_chunks*4)
@@ -36,7 +38,9 @@
 bits 64
 %include "../../../../toolchain/cdna4_gfx950.inc"
 
-%ifdef HEAD_SPLIT
+%ifdef SMP
+CDNA4_KERNEL_DESC 256, 56, 4096, 168, 68, 0x80
+%elifdef HEAD_SPLIT
 CDNA4_KERNEL_DESC 256, 48, 4096, 168, 60, 0x80
 %else
 CDNA4_KERNEL_DESC 256, 48, 4096, 164, 54, 0x80
@@ -56,6 +60,7 @@ times (256 - 64) db 0
 %define V_BI    157
 %define V_T     158             ; temps 158..163
 %define V_DOFF  164             ; HEAD_SPLIT: lane * 2
+%define V_LOFF  165             ; SMP: tok * M * 4
 
 ; SGPRs: s[4:5] p_val, s[6:7] p_idx, s[8:9] W chunk, s[10:11] x0, s12 M, s13 n_chunks,
 ; s14 x_stride, s16 row_base, s17 n_rows, s18 n_groups, s19 n_rows-1, s20 1152,
@@ -142,6 +147,15 @@ times (256 - 64) db 0
 %endif
     C4_V_MUL_LO_U32      V_XOFF, R_VSRC(0), R_IMM(40)
     C4_S_WAITCNT_LGKMCNT 0
+%ifdef SMP
+    C4_S_LOAD_DWORDX2    60, 0, 0x30                ; s[60:61] logits
+    C4_V_LSHRREV_B32     V_LOFF, R_IMM(4), 0
+    C4_S_LSHL_B32        40, 12, R_IMM(2)
+    C4_V_MUL_LO_U32      V_LOFF, R_VSRC(V_LOFF), 40 ; tok * M * 4
+    C4_V_AND_B32         V_T, R_IMM(3), 0
+    C4_V_CMP_E64         C4_OP_CMP_EQ_U32, 62, R_IMM(0), R_VSRC(V_T)  ; s[62:63] = lanes with (lane & 3) == 0
+    C4_S_WAITCNT_LGKMCNT 0
+%endif
 %ifdef B8   ; -DB8 (k_lmhead_q4_0_b8_r128.bin): WG w = chunk ((w >> 4) << 3) | (w & 7) of half (w >> 3) & 1:
     C4_S_LSHR_B32        3, 2, R_IMM(3)             ; WGs w, w + 8 (same XCD) read the same rows
     C4_S_AND_B32         3, 3, R_IMM(1)
@@ -361,6 +375,14 @@ times (256 - 64) db 0
     C4_S_LSHL_B32        40, 28, R_IMM(2)
     C4_S_ADD_U32         40, 40, 16
     C4_V_ADD_U32         V_T, 40, V_ROFF
+%ifdef SMP
+    C4_V_CMP_E64         C4_OP_CMP_GT_U32, 64, 12, R_VSRC(V_T)  ; row < M
+    C4_V_LSHL_ADD_U32    V_T + 2, R_VSRC(V_T), R_IMM(2), R_VSRC(V_LOFF)
+    C4_S_AND_B64         64, 64, 62
+    C4_S_AND_SAVEEXEC_B64 66, 64
+    C4_GLOBAL_STORE_DWORD V_T + 2, V_P, 60, 0, 0
+    C4_S_MOV_B64         S_EXEC, 66
+%endif
     C4_V_CMP_GT_F32      R_VSRC(V_P), V_BV
     C4_HAZ_VALU_SGPR
     C4_V_CNDMASK_B32     V_BV, R_VSRC(V_BV), V_P

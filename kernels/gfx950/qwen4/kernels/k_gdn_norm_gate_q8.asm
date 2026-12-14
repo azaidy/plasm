@@ -8,6 +8,8 @@
 ; and quantizes 4 x 32 floats -> Q8_1 at gdn_out_q8_base + t*5120 + hv*160.
 ; wave64: lane l holds j = l and j = l + 64; each Q8_1 pass writes 2 blocks
 ; (one per 32-lane half).
+; -DF32OUT (k_gdn_norm_gate_f32.bin, FP8 build): y as f32 at out + t*16384 + hv*512
+;   (+ j*4), no Q8_1 (the BF16 ssm_out GEMV rounds x itself).
 ; Launch: block_x = 64, grid_x = 128 * 64 (8192), lds_bytes = 0
 ;   (gfx1201: block_x = 32, grid_x = 128 * 32). Same 128 workgroups.
 ; ============================================================================
@@ -45,7 +47,11 @@ times (256 - 64) db 0
 .b8_h0:
 %endif
 
+%ifdef F32OUT
+    C4_S_LSHL_B32        20, 2, R_IMM(14)           ; out += t*16384
+%else
     C4_S_MUL_I32_LIT     20, 2, 5120
+%endif
     C4_S_ADD_U32         4, 4, 20
     C4_S_ADDC_U32        5, 5, R_IMM(0)             ; out_q8 += t*5120
     C4_S_LSHL_B32        20, 2, R_IMM(15)
@@ -89,10 +95,17 @@ times (256 - 64) db 0
 %assign _c (_c + 1)
 %endrep
 
+%ifdef F32OUT
+    C4_S_ADD_U32         4, 4, 22
+    C4_S_ADDC_U32        5, 5, R_IMM(0)             ; out += hv*512
+    C4_GLOBAL_STORE_DWORD 1, 2, 4, 0, 0
+    C4_GLOBAL_STORE_DWORD 1, 3, 4, 256, 0
+%else
     ; Q8_1: gid = hv*128 + l (blocks 0/1), then + 64 (blocks 2/3)
     C4_S_LSHL_B32        36, 3, R_IMM(7)
     C4_V_ADD_U32         15, 36, 0
     GDN_QUANT_Q8_1       2, 15, 4, 16, 38
     C4_V_ADD_U32         15, R_IMM(64), 15
     GDN_QUANT_Q8_1       3, 15, 4, 16, 38
+%endif
     C4_S_ENDPGM

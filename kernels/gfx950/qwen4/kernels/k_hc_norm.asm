@@ -14,7 +14,11 @@ bits 64
 %include "../../../../toolchain/cdna4_gfx950.inc"
 %include "q8_1_wave64_misc.inc"
 
+%ifdef D8K
+CDNA4_KERNEL_DESC 256, 40, 1024, 76, 40, 0x80
+%else
 CDNA4_KERNEL_DESC 256, 40, 1024, 72, 40, 0x80
+%endif
 times (256 - 64) db 0
 
 ; ----------------------------------------------------------------------------
@@ -121,15 +125,78 @@ times (256 - 64) db 0
 
     C4_S_LSHL_B32        12, 10, R_IMM(2)           ; dim * 4
     C4_S_MUL_I32         19, 2, 12                  ; tgid * dim * 4
+%ifdef PFX                          ; -DPFX (k_pf_norm_x*.bin, c = 1 prefill MTP): group = token, one weight,
+    C4_S_LSHL_B32        13, 2, R_IMM(16)           ; out = eh_proj x rows [4][4096] f32: + tgid * 64 KiB,
+    C4_S_ADD_U32         4, 4, 13                   ; dim 2048: 4 copies at + c * 16 KiB,
+    C4_S_ADDC_U32        5, 5, R_IMM(0)             ; D8K: stream r at + r * 16 KiB
+%else
     C4_S_ADD_U32         4, 4, 19
     C4_S_ADDC_U32        5, 5, R_IMM(0)
+%endif
     C4_S_ADD_U32         6, 6, 19
     C4_S_ADDC_U32        7, 7, R_IMM(0)
     C4_S_AND_B32         19, 2, R_IMM(3)            ; c = tgid & 3
+%ifdef PFX
+    C4_S_MOV_B32         19, R_IMM(0)
+%endif
     C4_S_MUL_I32         19, 19, 12                 ; c * dim * 4
     C4_S_ADD_U32         8, 8, 19
     C4_S_ADDC_U32        9, 9, R_IMM(0)
 
+%ifdef D8K
+    ; ===== -DD8K (k_hc_norm_8k.bin, FP8 MTP pre_fc_norm_hidden): ONE group, dim = 8192 =====
+    ; thread t owns the 8 elements 8t + 2048 r .. +7 (r = 0..3); x v8..v39, w v40..v71
+%assign _r 0
+%rep 4
+    C4_S_MOV_B32_LIT     13, (_r * 8192)
+    C4_V_ADD_U32         (2 + _r), 13, 1
+    C4_GLOBAL_LOAD_DWORDX4 (8 + 8 * _r), (2 + _r), 6, 0, 0
+    C4_GLOBAL_LOAD_DWORDX4 (12 + 8 * _r), (2 + _r), 6, 16, 0
+    C4_GLOBAL_LOAD_DWORDX4 (40 + 8 * _r), (2 + _r), 8, 0, 0
+    C4_GLOBAL_LOAD_DWORDX4 (44 + 8 * _r), (2 + _r), 8, 16, 0
+%assign _r (_r + 1)
+%endrep
+    C4_V_LSHRREV_B32     1, R_IMM(4), 0
+    C4_V_AND_B32         1, R_IMM(12), 1            ; v1 = (tid >> 6) * 4
+    C4_V_MOV_B32         6, R_IMM(0)
+    C4_S_WAITCNT_VMCNT   0
+%assign _k 0
+%rep 32
+    C4_V_FMAC_F32        6, R_VSRC(8 + _k), (8 + _k)
+%assign _k (_k + 1)
+%endrep
+    C4_WAVE64_SUM_F32    6, 7
+    C4_DS_WRITE_B32      1, 6, 0
+    C4_S_WAITCNT_LGKMCNT 0
+    C4_S_BARRIER
+    C4_V_MOV_B32         6, R_IMM(0)
+    C4_DS_READ_B128      72, 6, 0
+    C4_S_WAITCNT_LGKMCNT 0
+    C4_V_ADD_F32         72, R_VSRC(72), 73
+    C4_V_ADD_F32         74, R_VSRC(74), 75
+    C4_V_ADD_F32         7, R_VSRC(72), 74
+    C4_V_MUL_F32_LIT     7, 0x39000000, 7           ; * (1/8192)
+    C4_V_ADD_F32         7, 11, 7                   ; + eps
+    C4_V_RSQ_F32         7, R_VSRC(7)               ; v7 = inv_rms
+    C4_HAZ_TRANS
+%assign _k 0
+%rep 32
+    C4_V_MUL_F32         (8 + _k), R_VSRC(8 + _k), 7
+    C4_V_MUL_F32         (8 + _k), R_VSRC(8 + _k), (40 + _k)
+%assign _k (_k + 1)
+%endrep
+%assign _r 0
+%rep 4
+%ifdef PFX
+    C4_S_MOV_B32_LIT     13, (_r * 8192)
+    C4_V_ADD_U32         (2 + _r), 13, (2 + _r)
+%endif
+    C4_GLOBAL_STORE_DWORDX4 (2 + _r), (8 + 8 * _r), 4, 0, 0
+    C4_GLOBAL_STORE_DWORDX4 (2 + _r), (12 + 8 * _r), 4, 16, 0
+%assign _r (_r + 1)
+%endrep
+    C4_S_ENDPGM
+%endif
     C4_S_MOV_B32_LIT     13, 2048
     C4_S_CMP_EQ_U32      10, 13
     C4_S_CBRANCH_SCC0    .no_fast_load
@@ -185,6 +252,14 @@ times (256 - 64) db 0
 %endrep
     C4_GLOBAL_STORE_DWORDX4 1, 40, 4, 0, 0
     C4_GLOBAL_STORE_DWORDX4 1, 44, 4, 16, 0
+%ifdef PFX
+%rep 3
+    C4_S_ADD_U32_LIT     4, 4, 16384
+    C4_S_ADDC_U32        5, 5, R_IMM(0)
+    C4_GLOBAL_STORE_DWORDX4 1, 40, 4, 0, 0
+    C4_GLOBAL_STORE_DWORDX4 1, 44, 4, 16, 0
+%endrep
+%endif
     C4_S_CMP_EQ_U32      18, R_IMM(0)
     C4_S_CBRANCH_SCC1    .fast_done
     HC_Q8_QUAD           16

@@ -23,6 +23,12 @@ bits 64
 CDNA4_KERNEL_DESC 256, 80, 1668, 144, 52, 0x80
 times (256 - 64) db 0
     PF_ENTRY 512
+%elifdef BF16 ; -DBF16 (k_hc_up_bf16.bin, FP8 build): W_up BF16, lo bf16 in LDS (hc_up_c8.inc)
+%define H8_BF16
+%include "c4_extra_bf16.inc"
+CDNA4_KERNEL_DESC 256, 80, 2564, 228, 50, 0x80
+times (256 - 64) db 0
+    PF_ENTRY 256                        ; run-ahead prefetch WGs: tgid >= 256
 %else
 CDNA4_KERNEL_DESC 256, 80, 1668, 144, 50, 0x80
 times (256 - 64) db 0

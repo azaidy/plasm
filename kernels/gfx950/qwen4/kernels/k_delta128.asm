@@ -8,6 +8,7 @@
 ;   3. kv_mem = g * sum_i S[i,j]*k[i]; delta = (v[j]-kv_mem)*b
 ;   4. S[i,j] = S[i,j]*g + k[i]*delta; out[j] = sum_i S[i,j]*q[i]
 ;   5. RMSNorm(out, ssm_norm, eps=1e-6) * sigmoid(z[hv, j]) -> Q8_1 gdn_out
+;   -DF32OUT (k_delta128_f32.bin, FP8 build): y as f32 at gdn_out + hv*512 + j*4 (no Q8_1)
 ;
 ; Kernarg (64B):
 ;   +0x00: u64 gdn_out_q8 (Q8_1 [128 blocks x 40 B])
@@ -258,8 +259,14 @@ times (256 - 64) db 0
     C4_HAZ_TRANS
     C4_V_MUL_F32         18, R_VSRC(18), 15
 
+%ifdef F32OUT
+    C4_S_ADD_U32         4, 4, 23
+    C4_S_ADDC_U32        5, 5, R_IMM(0)             ; out + hv*512
+    C4_GLOBAL_STORE_DWORD 20, 18, 4, 0, 0
+%else
     ; Fused Q8_1: gid = hv * 128 + j
     C4_S_LSHL_B32        36, 2, R_IMM(7)
     C4_V_ADD_U32         1, 36, 0
     GDN_QUANT_Q8_1       18, 1, 4, 24, 38
+%endif
     C4_S_ENDPGM

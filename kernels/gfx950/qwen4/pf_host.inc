@@ -8,7 +8,11 @@
 ; 5 = shexp_gu, 6 = rtr_dedup, 7 = none.
 ; ============================================================================
 %ifndef PF_CFG
+%ifdef FP8
+%define PF_CFG 0                ; FP8 (BF16 dense): no gain (A/B 505 vs 504 ms decode, PF on vs off)
+%else
 %define PF_CFG 1
+%endif
 %endif
 
 ; PF_SET kernarg reg, kernarg offset, host h (imm / reg / mem): if on, write the

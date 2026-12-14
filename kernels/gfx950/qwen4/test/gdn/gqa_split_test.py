@@ -26,6 +26,11 @@ SCALE = 0x3D800000          # 0.0625
 WS_BYTES = 0x8000 + 6 * 2 * 32 * 8192
 
 
+def bf16(a):     # f32 -> bf16 bits, round to nearest even (the KV cache format)
+    u = np.asarray(a, F32).view(np.uint32).astype(np.uint64)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+
 def sig(x):
     return 1.0 / (1.0 + np.exp(-x))
 
@@ -70,11 +75,11 @@ def build_check():
             Vc[L + B - 1:] = np.nan
         Q = rng.normal(0, 1, (B, 16, 256)).astype(F32)
         G = rng.normal(0, 1, (B, 16, 256)).astype(F32)
-        kco, vco, qo, go = j.buf(Kc), j.buf(Vc), j.buf(Q), j.buf(G)
+        kco, vco, qo, go = j.buf(bf16(Kc)), j.buf(bf16(Vc)), j.buf(Q), j.buf(G)   # bf16 KV cache
         oo = j.buf(B * 16 * 256 * 4)
         launch_new(j, k, oo, qo, kco, vco, go, L, B, ws)
-        Kc = np.nan_to_num(Kc[:L + B], nan=0.0).astype(np.float64)
-        Vc = np.nan_to_num(Vc[:L + B], nan=0.0).astype(np.float64)
+        Kc = np.nan_to_num((bf16(Kc[:L + B]).astype(np.uint32) << 16).view(F32), nan=0.0).astype(np.float64)
+        Vc = np.nan_to_num((bf16(Vc[:L + B]).astype(np.uint32) << 16).view(F32), nan=0.0).astype(np.float64)
         meta.append({"B": B, "L": L, "out": oo, "nan": nan_tail})
         ref.append(ref_gqa(Q.astype(np.float64), Kc, Vc, G.astype(np.float64), L, B))
     meta.append({"ws": ws})

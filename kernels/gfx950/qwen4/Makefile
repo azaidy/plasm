@@ -2,6 +2,9 @@
 BUILD := build
 MTP_K ?= 3
 DF2 ?= 0
+SAMPLING ?= 0
+SMPX := $(if $(filter 1,$(SAMPLING)),_smp)
+SMP_BINS := $(if $(filter 1,$(SAMPLING)),$(BUILD)/k_sample.bin $(BUILD)/k_lmhead_q4_0_b4_r128_smp.bin $(BUILD)/k_lmhead_q4_0_b4_r128_hs_smp.bin smp_host.inc)
 DF_BINS := $(if $(filter 1,$(DF2)),$(patsubst %,$(BUILD)/%.bin,k_df_gemv_q8_b8 k_df_norm k_df_conv0 k_df_attn \
            k_df_kv_ring k_df_select k_df_lmhead_q4_0_b7 k_df_topk16 k_df_topk16_merge k_df_tapcopy k_df_lmhead_q4_0_b7_hs) df_host.inc)
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
@@ -29,7 +32,14 @@ KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
 .PHONY: all verify clean
 
-all: $(BUILD)/qwen4_kfd
+# make MAX_SEQ=8192 (or 4096): build/qwen4_kfd_s8192, c = 1 MTP_K = 3 with 8192 positions (KV + 132 MiB)
+MAX_SEQ ?= 2048
+SEQX := $(if $(filter-out 2048,$(MAX_SEQ)),_s$(MAX_SEQ))
+SEQDEF := $(if $(SEQX),-DQ4_MAX_SEQ=$(MAX_SEQ))
+SEQBIN := $(if $(SEQX),$(BUILD)/k_gqa_gate_fast_long.bin)
+BENCHDEF := $(if $(filter 1,$(PROMPT_IDS)),-DPROMPT_IDS) $(if $(filter 1,$(MULTI_PROMPT)),-DPROMPT_IDS -DMULTI_PROMPT)
+
+all: $(BUILD)/qwen4_kfd$(if $(filter 1,$(FP8)),_fp8,$(SEQX)$(SMPX))
 
 $(BUILD):
 	mkdir -p $@
@@ -58,6 +68,13 @@ $(BUILD)/k_gemv_q8_b8_fast.bin: kernels/k_gemv_q8_b4_fast.asm ../../../toolchain
 $(BUILD)/%_hs.bin: kernels/%.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
 	nasm -Wall -Werror -I kernels/ -DHEAD_SPLIT -f bin $< -o $@
 
+# SAMPLING=1 (GPU sampling, smp_host.inc): LM head that also stores the logits
+$(BUILD)/%_smp.bin: kernels/%.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DSMP -f bin $< -o $@
+
+$(BUILD)/%_hs_smp.bin: kernels/%.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DSMP -DHEAD_SPLIT -f bin $< -o $@
+
 MOE_B8_BINS := $(patsubst %,$(BUILD)/k_moe_%_b128_b8.bin,gu_q4k gu_q5k gu_iq4xs dn_q5k dn_q6k)
 $(BUILD)/k_moe_%_b128_b8.bin: kernels/k_moe_%_b128.asm ../../../toolchain/cdna4_gfx950.inc kernels/moe_common.inc | $(BUILD)
 	nasm -Wall -Werror -I kernels/ -DB8 -f bin $< -o $@
@@ -85,13 +102,66 @@ $(BUILD)/gguf_qwen4.o: gguf_qwen4.asm qwen4_consts.inc ../kfd_consts.inc | $(BUI
 	$(NASMH) -f elf64 $< -o $@
 
 $(BUILD)/tokenizer_qwen4.o: tokenizer_qwen4.asm ../kfd_consts.inc | $(BUILD)
-	$(NASMH) -f elf64 $< -o $@
+	$(NASMH) $(if $(filter 1,$(EFFORT_HIGH)),-DEFFORT_HIGH) -f elf64 $< -o $@
+$(BUILD)/tokenizer_qwen4.o: $(shell mkdir -p $(BUILD); echo '$(EFFORT_HIGH)' | cmp -s - $(BUILD)/.effort_high || echo '$(EFFORT_HIGH)' > $(BUILD)/.effort_high; echo $(BUILD)/.effort_high)
 
-$(BUILD)/main.o: main.asm qwen4_consts.inc pf_host.inc ../kfd_consts.inc ../model_paths.inc $(KERNEL_BINS) $(BUILD)/k_step_accept7.bin $(BUILD)/k_gemv_q4_0_b8_lx.bin $(BUILD)/k_hc_dn_b8.bin $(BUILD)/k_shexp_gu_swiglu_b8.bin $(BUILD)/k_gdn_norm_gate_b8.bin $(BUILD)/k_gemv_q8_b8_fast.bin $(BUILD)/k_gemv_bf16_b8.bin $(BUILD)/k_hc_up_c8_b8.bin $(BUILD)/k_gemv_q4_0_b8.bin $(BUILD)/k_router_select_dedup_b8.bin $(MOE_B8_BINS) $(ATT_B8_BINS) $(BUILD)/k_ple_conv8.bin $(DF_BINS) $(BUILD)/k_lmhead_q4_0_b4_r128_hs.bin $(BUILD)/k_gemv_q4_0_hs.bin | $(BUILD)
-	$(NASMH) -DMTP_K=$(MTP_K) $(if $(filter 1,$(DF2)),-DDRAFT_DF2) -f elf64 $< -o $@
+$(BUILD)/main$(SEQX)$(SMPX).o: main.asm qwen4_consts.inc pf_host.inc ../kfd_consts.inc ../model_paths.inc $(KERNEL_BINS) $(BUILD)/k_step_accept7.bin $(BUILD)/k_gemv_q4_0_b8_lx.bin $(BUILD)/k_hc_dn_b8.bin $(BUILD)/k_shexp_gu_swiglu_b8.bin $(BUILD)/k_gdn_norm_gate_b8.bin $(BUILD)/k_gemv_q8_b8_fast.bin $(BUILD)/k_gemv_bf16_b8.bin $(BUILD)/k_hc_up_c8_b8.bin $(BUILD)/k_gemv_q4_0_b8.bin $(BUILD)/k_router_select_dedup_b8.bin $(MOE_B8_BINS) $(ATT_B8_BINS) $(BUILD)/k_ple_conv8.bin $(DF_BINS) $(BUILD)/k_lmhead_q4_0_b4_r128_hs.bin $(BUILD)/k_gemv_q4_0_hs.bin $(SEQBIN) $(SMP_BINS) | $(BUILD)
+	$(NASMH) -DMTP_K=$(MTP_K) $(SEQDEF) $(if $(filter 1,$(DF2)),-DDRAFT_DF2) $(BENCHDEF) $(if $(SMPX),-DSAMPLING) -f elf64 $< -o $@
 
-$(BUILD)/qwen4_kfd: $(BUILD)/main.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o
+$(BUILD)/k_gqa_gate_fast_long.bin: kernels/k_gqa_gate_fast.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DLONG -f bin $< -o $@
+# QSA indexer (FP8 + MAX_SEQ 8192): k_qk_norm_rope -DIDX, k_idx_select, k_gqa_gate_fast -DLONG -DIDX
+IDX_BINS := $(BUILD)/k_qk_norm_rope_idx.bin $(BUILD)/k_idx_select.bin $(BUILD)/k_gqa_gate_fast_idx.bin
+$(BUILD)/k_qk_norm_rope_idx.bin: kernels/k_qk_norm_rope.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DIDX -f bin $< -o $@
+$(BUILD)/k_gqa_gate_fast_idx.bin: kernels/k_gqa_gate_fast.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DLONG -DIDX -f bin $< -o $@
+SEQBIN += $(if $(SEQX),$(IDX_BINS))
+
+$(BUILD)/qwen4_kfd$(SEQX)$(SMPX): $(BUILD)/main$(SEQX)$(SMPX).o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
+# FP8 build (Qwen/Qwen4-35B-A3B-FP8 as plasm-fp8.gguf, fp8/conv/conv.py): make FP8=1 -> build/qwen4_kfd_fp8 (always with SAMPLING)
+FP8_BINS := $(BUILD)/k_tok_embed_fp8.bin $(BUILD)/k_ple_lookup_fp8.bin
+$(FP8_BINS): $(BUILD)/%_fp8.bin: kernels/%.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DFP8 -f bin $< -o $@
+$(BUILD)/gguf_qwen4_fp8.o: gguf_qwen4.asm qwen4_consts.inc ../kfd_consts.inc | $(BUILD)
+	$(NASMH) -DFP8 -f elf64 $< -o $@
+# BF16 dense kernels of the FP8 build (k_gemv_bf16x variants, BF16 HC pair, f32 GDN epilogue)
+FP8B_BINS := $(patsubst %,$(BUILD)/%.bin,k_gemv_bf16x k_gemv_bf16x_ks k_hc_dn_bf16 k_hc_up_bf16 k_gdn_norm_gate_f32 k_delta128_f32 k_hc_norm_8k)
+FP8B_SRC_k_gemv_bf16x_ks := k_gemv_bf16x -DKS
+FP8B_SRC_k_hc_dn_bf16 := k_hc_dn_b4 -DBF16
+FP8B_SRC_k_hc_up_bf16 := k_hc_up_c8_b4 -DBF16
+FP8B_SRC_k_gdn_norm_gate_f32 := k_gdn_norm_gate_q8 -DF32OUT
+FP8B_SRC_k_delta128_f32 := k_delta128 -DF32OUT
+FP8B_SRC_k_hc_norm_8k := k_hc_norm -DD8K
+$(filter-out $(BUILD)/k_gemv_bf16x.bin,$(FP8B_BINS)): $(BUILD)/%.bin: kernels/k_gemv_bf16x.asm kernels/k_hc_dn_b4.asm kernels/k_hc_up_c8_b4.asm kernels/k_gdn_norm_gate_q8.asm kernels/k_delta128.asm kernels/k_hc_norm.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ $(wordlist 2,9,$(FP8B_SRC_$*)) -f bin kernels/$(firstword $(FP8B_SRC_$*)).asm -o $@
+$(BUILD)/main_fp8.o: main.asm $(BUILD)/main$(SEQX).o $(FP8_BINS) $(FP8B_BINS) $(SEQBIN) $(BUILD)/k_sample.bin smp_host.inc | $(BUILD)
+	$(NASMH) -DFP8 -DSAMPLING -DMTP_K=$(MTP_K) $(SEQDEF) $(if $(filter 1,$(DF2)),-DDRAFT_DF2) $(BENCHDEF) $(PFC1DEF) -f elf64 $< -o $@
+$(BUILD)/qwen4_kfd_fp8: $(BUILD)/main_fp8.o $(BUILD)/gguf_qwen4_fp8.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+$(BUILD)/main_fp8.o: $(patsubst %,$(BUILD)/k_moe_%_fp8.bin,gu dn ggu gdn)   # FP8 routed-expert MoE
+# c = 1 batched prompt prefill (pf_c1.inc): make FP8=1 PF_C1=1; PF_DUMP=1 (+ or without PF_C1):
+# post-layer res_hc rows + last-row logits -> plasm_pf_dump.bin (debug)
+PFC1_K := k_pf_gemm_bf16 k_pf_ksum k_pf_conv4_t k_pf_gdn_prep k_pf_gdn_delta k_pf_moe_sort k_pf_moe_xq k_pf_moe_red \
+          k_pf_lo_silu k_pf_rowdot k_pf_ple_conv k_pf_ple_gate k_pf_gqa k_pf_norm_x k_pf_norm_x8k $(if $(SEQX),k_pf_qkn_idx k_pf_qkn_idxq k_pf_idx_select k_pf_gqa_idx)
+PFC1DEF := $(if $(filter 1,$(PF_C1)),-DPF_C1) $(if $(filter 1,$(PF_DUMP)),-DPF_DUMP)
+$(BUILD)/k_pf_ple_gate.bin: kernels/k_ple_gate.asm ../../../toolchain/cdna4_gfx950.inc | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DTROWS -f bin $< -o $@
+$(BUILD)/k_pf_gqa.bin: kernels/k_gqa_gate_fast.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DPFWS -f bin $< -o $@
+$(BUILD)/k_pf_qkn_idx.bin: kernels/k_qk_norm_rope.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DIDX -DPFQ -f bin $< -o $@
+$(BUILD)/k_pf_norm_x.bin $(BUILD)/k_pf_norm_x8k.bin: kernels/k_hc_norm.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DPFX $(if $(findstring 8k,$@),-DD8K) -f bin $< -o $@
+# prefill rows >= 2048 (QSA sparse range) in batched chunks: index q of every row, select, masked GQA
+$(BUILD)/k_pf_qkn_idxq.bin: kernels/k_qk_norm_rope.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DIDX -DPFQ2 -f bin $< -o $@
+$(BUILD)/k_pf_idx_select.bin: kernels/k_idx_select.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DPFR -f bin $< -o $@
+$(BUILD)/k_pf_gqa_idx.bin: kernels/k_gqa_gate_fast.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DPFWS -DLONG -DIDX -f bin $< -o $@
+$(BUILD)/main_fp8.o: $(if $(filter 1,$(PF_C1)),$(PFC1_K:%=$(BUILD)/%.bin)) $(if $(PFC1DEF),pf_c1.inc)
 
 # Multi-sequence decode prototype (notes/multiseq.md): make build/qwen4_kfd_ns64_b0_g32 N_SEQ=64
 # modes: default = BN; NS_DEFS=-DNS_MOE4 NSX=_m4: + B = 4 MoE per group of 4; NS_DEFS=-DNS_NOBN NSX=_p0: P0
