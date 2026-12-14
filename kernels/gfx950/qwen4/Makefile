@@ -39,7 +39,7 @@ SEQDEF := $(if $(SEQX),-DQ4_MAX_SEQ=$(MAX_SEQ))
 SEQBIN := $(if $(SEQX),$(BUILD)/k_gqa_gate_fast_long.bin)
 BENCHDEF := $(if $(filter 1,$(PROMPT_IDS)),-DPROMPT_IDS) $(if $(filter 1,$(MULTI_PROMPT)),-DPROMPT_IDS -DMULTI_PROMPT)
 
-all: $(BUILD)/qwen4_kfd$(if $(filter 1,$(FP8)),_fp8,$(SEQX)$(SMPX))
+all: $(BUILD)/qwen4_kfd$(if $(filter 1,$(FP8)),_fp8$(if $(filter 1,$(C4)),_c4),$(SEQX)$(SMPX))
 
 $(BUILD):
 	mkdir -p $@
@@ -209,6 +209,12 @@ $(BUILD)/k_pf_idx_select.bin: kernels/k_idx_select.asm ../../../toolchain/cdna4_
 $(BUILD)/k_pf_gqa_idx.bin: kernels/k_gqa_gate_fast.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
 	nasm -Wall -Werror -I kernels/ -DPFWS -DLONG -DIDX -f bin $< -o $@
 $(BUILD)/main_fp8.o: $(if $(filter 1,$(PF_C1)),$(PFC1_K:%=$(BUILD)/%.bin)) $(if $(PFC1DEF),pf_c1.inc)
+
+# c = 4 continuous-batching decode on the FP8 GPU loop (c4_host.inc), make FP8=1 MULTI_PROMPT=1 C4=1 [C4_EXPSTAT=1]
+$(BUILD)/main_fp8_c4.o: main.asm c4_host.inc $(BUILD)/main_fp8.o | $(BUILD)
+	$(NASMH) -DFP8 -DSAMPLING -DC4 $(if $(filter 1,$(C4_EXPSTAT)),-DC4_EXPSTAT) -DMTP_K=$(MTP_K) $(SEQDEF) $(BENCHDEF) $(PFC1DEF) -f elf64 $< -o $@
+$(BUILD)/qwen4_kfd_fp8_c4: $(BUILD)/main_fp8_c4.o $(BUILD)/gguf_qwen4_fp8.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd_ns.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
 
 # Multi-sequence decode prototype (notes/multiseq.md): make build/qwen4_kfd_ns64_b0_g32 N_SEQ=64
 # modes: default = BN; NS_DEFS=-DNS_MOE4 NSX=_m4: + B = 4 MoE per group of 4; NS_DEFS=-DNS_NOBN NSX=_p0: P0

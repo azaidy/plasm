@@ -32,6 +32,9 @@ extern kfd_hdp_ptr
 %ifdef N_SEQ
 extern kfd_grid_y
 %endif
+%ifdef C4
+extern kfd_grid_y
+%endif
 
 extern qwen4_load_models
 extern qwen4_embed_token
@@ -425,6 +428,9 @@ q4_enqueue:
 %ifdef N_SEQ
     call ns_ka_expand
 %endif
+%ifdef C4
+    call c4_ka_expand
+%endif
     cmp byte [g_stage],0
     je kfd_enqueue
     mov rax,[g_stage_n]
@@ -468,11 +474,18 @@ q4_flush:
     push rax
     push rdx
     lea rdx,[%1]
+%ifdef C4
+    push rcx
+    mov rcx,((%3) << 32) | (%2)
+    call c4_preg
+    pop rcx
+%else
     mov rax,[g_pt_ptr]
     mov [rax],rdx
     mov dword [rax+8],%2
     mov dword [rax+12],%3
     add qword [g_pt_ptr],16
+%endif
     pop rdx
     pop rax
 %%no:
@@ -497,6 +510,9 @@ q4_flush:
     call kfd_enqueue
 %endmacro
 %include "pf_host.inc"
+%ifdef C4
+%include "c4_host.inc"        ; c = 4 decode, replication stage (make FP8=1 MULTI_PROMPT=1 C4=1)
+%endif
 %ifdef DRAFT_DF2
 %include "df_host.inc"        ; DFlash2 block drafter (make MTP_K=7 DF2=1)
 %endif
@@ -4569,6 +4585,9 @@ qwen4_forward_batch4:
 %else
     ENQ_PF KSLOT_RTR_DEDUP_B4, (B_VERIFY*64), (B_VERIFY*64), 1280, 1
 %endif
+%ifdef C4_EXPSTAT
+    call c4_exp_log
+%endif
 %endif
 
 %if B_VERIFY != 4
@@ -5194,6 +5213,21 @@ _start:
     mov rbx,rax
     mov rdi,rax
     call kfd_prof_mark          ; PLASM_PROF: code base
+%ifdef C4
+    lea rax,[rbx+KSLOT_C4_STUBS]
+    mov [c4_stub_ptr],rax
+    mov dword [kfd_grid_y],1
+    push rbx
+    mov rdi,C4_N * (KSLOT_ARENA_SIZE - KSLOT_KERNARG_BASE)
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_alloc              ; VRAM kernarg ring (C4_N copies)
+    pop rbx
+    test rax,rax
+    jz .e_alloc
+    mov [c4_ka_vram],rax
+    lea rax,[c4_ka_shadow]
+    mov [g_ka_base],rax
+%endif
 %ifdef N_SEQ
     lea rax,[rbx+KSLOT_CODE_SIZE+0x2000]
     mov [g_ns_stub],rax
@@ -5221,6 +5255,10 @@ _start:
 %ifdef N_SEQ
     lea rdi,[rbx+%1]
     call ns_stub
+%endif
+%ifdef C4
+    lea rdi,[rbx+%1]
+    call c4_stub
 %endif
 %endmacro
 
@@ -5522,6 +5560,9 @@ _start:
     mov ecx,512/8               ; k_hc_up_c8_b4 counters: zero once (generation-counted)
 %endif
     rep stosq
+%ifdef C4
+    call c4_init_seqs           ; the same init in the blocks of sequences 1..3
+%endif
 
     ; Warm up AQL queue (1 empty BARRIER_AND) so first prefill packet never hits cold MES wakeup
     call kfd_sync
@@ -5592,12 +5633,14 @@ _start:
     mov r12,[g_mp_cur]
     cmp byte [r12],0
     je .mp_exit
+%ifndef C4                      ; C4: printed with the output (c4_print_seq)
     lea rdi,[m_prompt_hdr]
     call kfd_print_str
     mov rdi,[g_mp_n]
     call print_u64
     lea rdi,[m_nl]
     call kfd_print_str
+%endif
 %else
     lea rdi,[m_prompt_hdr]
     call kfd_print_str
@@ -5664,6 +5707,9 @@ _start:
 %endif
 .have_prompt:
     mov r13,rax                 ; n_prompt
+%ifdef C4
+    call c4_slot_begin
+%endif
     mov eax,[g_max_tokens]
 %ifdef N_SEQ
     add rax,r13                 ; N_SEQ: no MTP positions past the end
@@ -5789,6 +5835,9 @@ _start:
     mov [g_ttft_ms],rax
 %ifdef PF_DUMP
     call pf_dump_write
+%endif
+%ifdef C4
+    jmp c4_slot_end
 %endif
 %if %isdef(FP8) && %isdef(B8_HALVES)
     ; Pre-zero ACT_BLOCK_OUT (both halves) for SK2=1 atomic M3 before decode step 0
@@ -6190,6 +6239,9 @@ _start:
 ; kernel) or the end of the code arena.
 %ifdef N_SEQ
     SG_REC KSLOT_CODE_SIZE + 0x2000, SG_N * 256
+%endif
+%ifdef C4
+    SG_REC KSLOT_C4_STUBS, SG_N * 256
 %endif
 %assign SG_E KSLOT_CODE_SIZE
 %ifdef N_SEQ

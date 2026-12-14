@@ -230,6 +230,20 @@ smp_enq:
     mov r9d,1
 %else
     shl edx,6
+%ifdef C4
+    cmp byte [c4_on],0
+    je .c4_nofix
+    xor ecx,ecx
+.c4_fx:                         ; decode: seed + request index of each sequence
+    mov eax,[c4_req+rcx*4]
+    add rax,[g_smp_seed]
+    mov [c4_fix_val+rcx*8],rax
+    inc ecx
+    cmp ecx,C4_N
+    jb .c4_fx
+    mov dword [c4_fix_off],0x40
+.c4_nofix:
+%endif
     mov rdi,[g_code_vram]
     add rdi,KSLOT_SAMPLE
     mov rsi,r9

@@ -454,3 +454,18 @@ endstruc
 %define IDX_MASK_MTP        0x233E5000  ; [4096 B] MTP draft 1 mask (drafts 2, 3 reuse it)
 %define IDX_SPARSE_POS      2051        ; first position with (p + 1) / 4 > 512 blocks
 %endif
+%ifdef C4                       ; c = 4 decode (c4_host.inc): 4 x 1 GiB sequence blocks, c = 1 layout in each
+%if !%isdef(FP8) || !%isdef(MULTI_PROMPT) || B_VERIFY != 4 || %isdef(N_SEQ)
+%error "C4 needs FP8 + MULTI_PROMPT, MTP_K = 3, no N_SEQ"
+%endif
+%define C4_N                4
+%define C4_SEQ_STRIDE       0x40000000
+%undef ST_TOTAL_SIZE
+%define ST_TOTAL_SIZE       (C4_N * C4_SEQ_STRIDE)
+%define KSLOT_C4_STUBS      0xD8000     ; kernel entry stubs, 256 B each
+%define C4_HX_LO            0x48000     ; GTT host exchange (argmax, drafts, mirror, ring) of sequence 0
+%define C4_HX_SIZE          0x8000
+%define C4_HX_SHIFT         16          ; sequence s: + s * 64 KiB (the GTT kernarg area is unused in C4)
+%define C4_EXP_LOG          0x3A000000  ; C4_EXPSTAT: verify top-8 ids [step][layer][4][8] u32 (128 B entries)
+%define C4_EXP_STEPS        512
+%endif
