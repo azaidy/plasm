@@ -494,6 +494,12 @@
 %macro C4_HAZ_STORE_DATA 0              ; VMEM store of > 8 bytes -> VALU overwrites its data VGPRs: 2
     C4_S_NOP 1
 %endmacro
+; v_dot* writes a VGPR, then a different VALU op (or a dot reading it as
+; src0/src1) reads it: 3 (LLVM DotWriteDifferentVALURead). dot -> same dot
+; srcC (accumulate chain) needs none. Seen on MI355X: s_nop 1 reads stale data.
+%macro C4_HAZ_DOT 0
+    C4_S_NOP 2
+%endmacro
 
 ; ============================================================================
 ; More VOP1 / VOP2 / VOP3 / SOP2 / GLOBAL / DS encoders (qwen4 port)
@@ -622,6 +628,9 @@
 %endmacro
 %macro C4_DS_READ_B128 3
     C4_DS 0xFF, %1, %2, 0, 0, %3
+%endmacro
+%macro C4_DS_WRITE_B8 3                 ; addr, data (low byte), offset
+    C4_DS 0x1E, 0, %1, %2, 0, %3
 %endmacro
 %macro C4_DS_WRITE_B64 3                ; addr, data, offset
     C4_DS 0x4D, 0, %1, %2, 0, %3

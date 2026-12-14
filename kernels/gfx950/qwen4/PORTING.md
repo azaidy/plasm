@@ -67,6 +67,9 @@ The source of each kernel is the same-named file in `kernels/gfx1201/qwen4/kerne
 * **wave64 EXEC/VCC are 64-bit.** SGPR pairs must start at an even index.
   `v_cmp` writes all 64 bits of VCC. When only some lanes are active, DPP
   reads from inactive lanes return the lane's own old value (bound_ctrl 0).
+* **64/128-bit VGPR tuples in memory ops start at an even VGPR** (dwordx2/x4
+  loads and stores, ds b64/b128). The disassembler accepts odd tuples; only the
+  llvm-mc re-assembly check (`test/gemv/reasm_check.py`) finds them.
 * **Wave id in a workgroup = tid >> 6** (was tid >> 5). LDS slot math changes.
 * **LDS:** up to 64 KiB per workgroup here is safe (gfx950 has 160 KiB per CU).
 * **Cross-workgroup data in one kernel** (none of the gfx1201 kernels uses
@@ -86,6 +89,7 @@ The source of each kernel is the same-named file in `kernels/gfx1201/qwen4/kerne
 | EXEC write -> DPP                                                    | C4_HAZ_EXEC_DPP            |
 | VALU writes VGPR -> v_readlane / v_readfirstlane reads it            | C4_HAZ_READLANE            |
 | VMEM store > 8 bytes -> VALU writes its data VGPRs                    | C4_HAZ_STORE_DATA          |
+| v_dot* result -> other VALU op, or a dot as src0/src1 (dot -> same dot srcC: none) | C4_HAZ_DOT  |
 
 The reduction macros (C4_ROW16_RED, C4_HALF32_RED, C4_WAVE64_RED and the
 SUM/MAX short names) include their own hazard nops. They are verified on the

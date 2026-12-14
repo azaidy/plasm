@@ -65,6 +65,19 @@ default rel
 %define AQ_RDID_BASE_OFF        136
 %define AQ_QUEUE_PROPERTIES     180
 %define AMD_QUEUE_PROPERTIES_IS_PTR64   2
+%define AMD_QUEUE_PROPERTIES_ENABLE_PROFILING 8
+; PLASM_PROF=1: every dispatch gets its own completion signal; the CP writes
+; start_ts / end_ts (amd_signal_t +32 / +40). kfd_fini writes plasm_prof.bin:
+;   header 64 B: 'PRF1', u32 n, u32 n_marks, then marks at +64 (16 x {u64 idx, u64 val})
+;   then n x 16 B {u64 kernel_object, u32 grid_x, u16 block_x, u16 barrier}
+;   then n x 64 B amd_signal_t (start_ts +32, end_ts +40)
+; HDP flush (MMIO remap page, KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP): CPU writes
+; to VRAM through the BAR pass the host data path; write HDP_MEM_FLUSH_CNTL
+; (page offset 0) and read it back before a doorbell so that the GPU sees
+; kernargs written to VRAM (as HIP does for device-memory kernargs).
+%define KFD_MEM_MMIO_REMAP      0x00000010
+%define PROF_CAP                262144
+%define PROF_MARKS              16
 
 section .rodata
 p_kfd:              db '/dev/kfd',0
@@ -75,6 +88,10 @@ p_suf_gpu_id:       db '/gpu_id',0
 p_render_pfx:       db '/dev/dri/renderD',0
 k_env_kfd_node:     db 'PLASM_KFD_NODE=',0
 k_env_render_node:  db 'PLASM_RENDER_NODE=',0
+k_env_prof:         db 'PLASM_PROF=',0
+p_prof_out:         db 'plasm_prof.bin',0
+m_no_hdp:           db 'KFD-GFX950: no HDP flush page (kernargs stay in GTT)',10,0
+m_prof:             db 'KFD-GFX950 profiling on: plasm_prof.bin',10,0
 k_prop_gfx_ver:     db 'gfx_target_version ',0
 k_prop_drm_minor:   db 'drm_render_minor ',0
 k_prop_simd:        db 'simd_count ',0
@@ -126,6 +143,17 @@ path_buf:       resb 128
 render_path_buf:resb 128
 props_buf:      resb 4096
 env_buf:        resb 8192
+prof_on:        resq 1
+%ifdef N_SEQ
+global kfd_grid_y
+kfd_grid_y:     resd 1          ; N_SEQ: grid y of the next dispatches (main sets it)
+%endif
+kfd_hdp_ptr:    resq 1          ; HDP_MEM_FLUSH_CNTL mapping (0 = none)
+prof_n:         resq 1
+va_prof:        resq 1
+prof_hdr:       resb 64
+prof_marks:     resb PROF_MARKS * 16
+prof_rec:       resb PROF_CAP * 16
 
 section .text
 global kfd_init
@@ -137,6 +165,8 @@ global kfd_sync
 global kfd_fini
 global kfd_print_str
 global kfd_print_hex64
+global kfd_prof_mark
+global kfd_hdp_ptr
 
 ; ----------------------------------------------------------------------------
 ; Minimal zero-libc print helpers
@@ -829,6 +859,30 @@ kfd_init:
     js .e11
     add rax,r12
     mov [doorbell_ptr],rax
+
+    ; 10. HDP flush page (optional; kfd_hdp_ptr stays 0 on failure)
+    call kfd_map_hdp
+
+    ; 11. Optional dispatch profiling (PLASM_PROF)
+    lea rdi,[env_buf]
+    mov rsi,[rsp+0]
+    lea rdx,[k_env_prof]
+    call kfd_find_env
+    test rax,rax
+    jz .no_prof
+    mov rdi,PROF_CAP * 64
+    mov rsi,KFD_ALLOC_GTT_COHERENT
+    call kfd_alloc
+    test rax,rax
+    jz .no_prof
+    mov [va_prof],rax
+    mov qword [prof_n],0
+    mov qword [prof_on],1
+    mov rdi,[va_ptrs]
+    or dword [rdi+AQ_QUEUE_PROPERTIES],AMD_QUEUE_PROPERTIES_ENABLE_PROFILING
+    lea rdi,[m_prof]
+    call kfd_print_str
+.no_prof:
     xor eax,eax
     jmp .ret
 
@@ -878,6 +932,64 @@ kfd_init:
     pop r13
     pop r12
     pop rbp
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_hdp_flush(): flush the HDP write path if the page is mapped.
+; Clobbers nothing but flags.
+; ----------------------------------------------------------------------------
+kfd_hdp_flush:
+    push rax
+    mov rax,[kfd_hdp_ptr]
+    test rax,rax
+    jz .r
+    sfence
+    mov dword [rax],1
+    mov eax,[rax]               ; read back: the flush write has completed
+.r:
+    pop rax
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_map_hdp(): allocate the MMIO remap page and mmap it (via /dev/kfd).
+; ----------------------------------------------------------------------------
+kfd_map_hdp:
+    push rbx
+    lea rdi,[ioc_buf]
+    xor eax,eax
+    mov ecx,16
+    rep stosq
+    lea rdx,[ioc_buf]
+    mov rax,[va_cursor]
+    mov [rdx+0],rax             ; va_addr (GPUVM range; CPU maps elsewhere)
+    add qword [va_cursor],0x10000
+    mov qword [rdx+8],4096
+    mov eax,[gpu_id]
+    mov [rdx+32],eax
+    mov dword [rdx+36],KFD_MEM_MMIO_REMAP | KFD_MEM_WRITABLE | KFD_MEM_COHERENT
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
+    mov eax,SYS_ioctl
+    syscall
+    test rax,rax
+    js .fail
+    mov r9,[ioc_buf+24]         ; mmap_offset (KFD_MMAP_TYPE_MMIO)
+    xor edi,edi
+    mov esi,4096
+    mov edx,PROT_READ | PROT_WRITE
+    mov r10d,MAP_SHARED
+    mov r8d,[fd_kfd]
+    mov eax,SYS_mmap
+    syscall
+    cmp rax,-4096
+    ja .fail
+    mov [kfd_hdp_ptr],rax
+    pop rbx
+    ret
+.fail:
+    lea rdi,[m_no_hdp]
+    call kfd_print_str
     pop rbx
     ret
 
@@ -935,6 +1047,7 @@ kfd_ring_room:
     cmp r11,KFD_RING_PKTS - 64
     jb .ok
     mov [rax+AQ_WRITE_DISPATCH_ID],r10 ; publish what is queued
+    call kfd_hdp_flush
     mov r11,[doorbell_ptr]
     lea rax,[r10-1]             ; doorbell = index of the last packet
     mov [r11],rax
@@ -958,7 +1071,7 @@ kfd_dispatch:
 
 ; ----------------------------------------------------------------------------
 ; kfd_enqueue(rdi = kernel_desc_va, rsi = kernarg_va, edx = grid_x,
-;             ecx = block_x, r8d = lds_bytes, r9d = barrier 0/1/2)
+;             ecx = block_x, r8d = lds_bytes, r9d = barrier 0/1/2 or a raw header > 2)
 ; Writes one 64-byte AQL kernel-dispatch packet (completion_signal = 0).
 ; Rings the doorbell at queued packet 16, 80, 144, ... so the GPU starts
 ; while the host still writes packets. Preserves rbx, rbp, r12..r15.
@@ -976,7 +1089,12 @@ kfd_enqueue:
     mov word  [rax+0x08],1      ; workgroup_size_z
     mov word  [rax+0x0A],0      ; reserved0
     mov dword [rax+0x0C],edx    ; grid_size_x (total work-items)
+%ifdef N_SEQ
+    mov r11d,[kfd_grid_y]       ; N_SEQ: one workgroup row per sequence
+    mov dword [rax+0x10],r11d   ; grid_size_y (main sets kfd_grid_y before the first dispatch)
+%else
     mov dword [rax+0x10],1      ; grid_size_y
+%endif
     mov dword [rax+0x14],1      ; grid_size_z
     mov dword [rax+0x18],0      ; private_segment_size
     mov dword [rax+0x1C],r8d    ; group_segment_size (LDS bytes)
@@ -984,7 +1102,13 @@ kfd_enqueue:
     mov [rax+0x28],rsi          ; kernarg_address
     mov qword [rax+0x30],0      ; reserved2
     mov qword [rax+0x38],0      ; completion_signal
+    cmp qword [prof_on],0
+    jne .prof
+.prof_done:
 
+    mov r11d,r9d                ; r9d > 2: raw AQL header (tests / benchmarks)
+    cmp r9d,2
+    ja .hdr_go
     mov r11d,AQL_HDR_KERNEL_DISPATCH_NOBAR
     test r9d,r9d
     jz .hdr_go
@@ -993,7 +1117,11 @@ kfd_enqueue:
     jne .hdr_go
     mov r11d,AQL_HDR_KERNEL_DISPATCH_SYS
 .hdr_go:
+%ifdef N_SEQ
+    or r11d,(2 << 16)           ; setup = 2 dimensions
+%else
     or r11d,(1 << 16)           ; setup = 1 dimension
+%endif
     sfence
     mov dword [rax+0x00],r11d   ; header + setup in one store, last
 
@@ -1006,6 +1134,51 @@ kfd_enqueue:
     cmp eax,16
     je kfd_kick
     ret
+.prof:                          ; own completion signal + host record
+    mov r11,[prof_n]
+    cmp r11,PROF_CAP
+    jae .prof_done
+    push rbx
+    mov rbx,r11
+    shl rbx,6
+    add rbx,[va_prof]
+    mov qword [rbx+0],AMD_SIGNAL_KIND_USER
+    mov qword [rbx+8],1
+    mov qword [rbx+32],0
+    mov qword [rbx+40],0
+    mov [rax+0x38],rbx
+    shl r11,4
+    lea rbx,[prof_rec]
+    mov [rbx+r11],rdi
+    mov [rbx+r11+8],edx
+    mov [rbx+r11+12],ecx
+    mov [rbx+r11+14],r9w        ; barrier mode in the high half of block_x
+    pop rbx
+    inc qword [prof_n]
+    jmp .prof_done
+
+; ----------------------------------------------------------------------------
+; kfd_prof_mark(rdi = value): records {current dispatch index, value} (up to
+; 16 marks) when PLASM_PROF is on. Preserves all registers.
+; ----------------------------------------------------------------------------
+kfd_prof_mark:
+    cmp qword [prof_on],0
+    je .r
+    push rax
+    push rcx
+    mov ecx,[prof_hdr+8]
+    cmp ecx,PROF_MARKS
+    jae .full
+    shl ecx,4
+    mov rax,[prof_n]
+    mov [prof_marks+rcx],rax
+    mov [prof_marks+rcx+8],rdi
+    inc dword [prof_hdr+8]
+.full:
+    pop rcx
+    pop rax
+.r:
+    ret
 
 ; ----------------------------------------------------------------------------
 ; kfd_kick() -> void : publish wptr_val and ring the 64-bit doorbell
@@ -1015,6 +1188,7 @@ kfd_kick:
     sfence
     mov rax,[va_ptrs]
     mov [rax+AQ_WRITE_DISPATCH_ID],r10 ; write_dispatch_id = packet count
+    call kfd_hdp_flush
     dec r10                     ; doorbell = index of the last packet (HSA)
     mov rax,[doorbell_ptr]
     mov [rax],r10
@@ -1115,6 +1289,57 @@ kfd_sync:
 ; kfd_fini() -> void
 ; ----------------------------------------------------------------------------
 kfd_fini:
+    cmp qword [prof_on],0
+    je .no_prof
+    call kfd_sync
+    mov dword [prof_hdr+0],0x31465250   ; 'PRF1'
+    mov rax,[prof_n]
+    mov [prof_hdr+4],eax
+    mov edi,AT_FDCWD
+    lea rsi,[p_prof_out]
+    mov edx,(1 | 0o100 | 0o1000)        ; O_WRONLY | O_CREAT | O_TRUNC
+    mov r10d,0o644
+    mov eax,SYS_openat
+    syscall
+    test rax,rax
+    js .no_prof
+    push rbx
+    push r12
+    mov rbx,rax
+    lea r12,[prof_hdr]
+    mov rdx,64 + PROF_MARKS * 16
+    call .wr
+    lea r12,[prof_rec]
+    mov rdx,[prof_n]
+    shl rdx,4
+    call .wr
+    mov r12,[va_prof]
+    mov rdx,[prof_n]
+    shl rdx,6
+    call .wr
+    mov edi,ebx
+    mov eax,SYS_close
+    syscall
+    pop r12
+    pop rbx
+    jmp .no_prof
+.wr:                            ; write rdx bytes from r12 to fd rbx (loops on short writes)
+    test rdx,rdx
+    jz .wr_done
+    push rdx
+    mov edi,ebx
+    mov rsi,r12
+    mov eax,SYS_write
+    syscall
+    pop rdx
+    test rax,rax
+    jle .wr_done
+    add r12,rax
+    sub rdx,rax
+    jmp .wr
+.wr_done:
+    ret
+.no_prof:
     lea rdx,[ioc_buf]
     mov eax,[queue_id]
     mov [rdx+0],eax
