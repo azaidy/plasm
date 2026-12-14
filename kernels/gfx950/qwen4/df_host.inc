@@ -27,11 +27,27 @@
 %define DF_KS_ATTN      (DF_CODE_BASE + 0x8000)
 %define DF_KS_KVRING    (DF_CODE_BASE + 0xA000)
 %define DF_KS_SELECT    (DF_CODE_BASE + 0xC000)
+%ifdef FP8
+%define DF_KS_LMHEAD    (DF_CODE_BASE + 0x10000)    ; 16 KiB for k_df_select_smp
+%define DF_KS_TOPK      (DF_CODE_BASE + 0x12000)
+%define DF_KS_MERGE     (DF_CODE_BASE + 0x14000)
+%define DF_KS_TAPCOPY   (DF_CODE_BASE + 0x16000)
+%define DF_KS_REPACK_Q8 (DF_CODE_BASE + 0x18000)    ; 4 KiB  (k_df_repack_q8_mfma, 0.94 KiB)
+%define DF_KS_ABSORB_V2 (DF_CODE_BASE + 0x19000)    ; 8 KiB  (k_df_absorb_v2, 7.52 KiB)
+%define DF_KS_EMB_PRE_V2 (DF_CODE_BASE + 0x1B000)   ; 8 KiB  (k_df_emb_pre_v2, 6.07 KiB)
+%define DF_KS_O_FFN_V2  (DF_CODE_BASE + 0x1D000)    ; 12 KiB (k_df_o_ffn_v2, 9.72 KiB)
+%define DF_KS_DN_PRE_V2 (DF_CODE_BASE + 0x20000)    ; 12 KiB (k_df_dn_pre_v2, 9.10 KiB)
+%define DF_KS_REPACK_FP8 (DF_CODE_BASE + 0x25000)   ; 4 KiB  (k_repack_bf16_to_fp8, 1.89 KiB)
+%define DF_KS_LMHEAD_FP8 (DF_CODE_BASE + 0x26000)   ; 12 KiB (k_df_lmhead_fp8_b7_topk16, 10.20 KiB)
+%define DF_KS_ATTN_V3   (DF_CODE_BASE + 0x29000)    ; 16 KiB (k_df_attn_v3, 15.75 KiB)
+%define DF_CODE_SIZE    0x2D000
+%else
 %define DF_KS_LMHEAD    (DF_CODE_BASE + 0xE000)
 %define DF_KS_TOPK      (DF_CODE_BASE + 0x10000)
 %define DF_KS_MERGE     (DF_CODE_BASE + 0x12000)
 %define DF_KS_TAPCOPY   (DF_CODE_BASE + 0x14000)
 %define DF_CODE_SIZE    0x15000
+%endif
 
 %define DF_V            Q4_N_VOCAB                  ; 248320
 %define DF_NWG          ((DF_V + 4095) / 4096)      ; 61 top-k slices
@@ -72,6 +88,10 @@ DF_BUF DF_ST_PV,    7 * 64 * 16 * 4
 DF_BUF DF_ST_PI,    7 * 64 * 16 * 4
 DF_BUF DF_ST_TV,    7 * 16 * 4
 DF_BUF DF_ST_TI,    7 * 16 * 4
+DF_BUF DF_ST_Q,     7 * 128             ; distributional draft q: [7] x {u32 id[16], f32 prob[16]}
+DF_BUF DF_ST_BV_SCR, 4096               ; Block Verification scratch (8x256 B + arrival_cnt at +0x800)
+DF_BUF DF_ST_CTR,   90112               ; 5 x 16 KiB MALL-separated barrier pages + 8 KiB k_df_select_smp_v2 scratch at +0x14000
+DF_BUF DF_ST_ATTN_WS, 0x108000          ; 1.03 MiB split-K workspace for k_df_attn_v3 (4 KiB ctrs at +0 zeroed at init)
 DF_BUF DF_ST_TOK,   64                  ; u32 DF_MASK_TOK (init only)
 %assign DF_ST_SIZE _dfo
 
@@ -80,20 +100,42 @@ align 64
 INCBIN_K bk_df_gemv,   "build/k_df_gemv_q8_b8.bin"
 INCBIN_K bk_df_norm,   "build/k_df_norm.bin"
 INCBIN_K bk_df_conv0,  "build/k_df_conv0.bin"
+%ifdef FP8
+INCBIN_K bk_df_attn,   "build/k_df_attn_v3.bin"
+%else
 INCBIN_K bk_df_attn,   "build/k_df_attn.bin"
+%endif
 INCBIN_K bk_df_kvring, "build/k_df_kv_ring.bin"
+%if %isdef(FP8) && %isdef(SAMPLING)
+INCBIN_K bk_df_select, "build/k_df_select_smp.bin"
+%else
 INCBIN_K bk_df_select, "build/k_df_select.bin"
+%endif
 INCBIN_K bk_df_lmhead, "build/k_df_lmhead_q4_0_b7.bin"
 INCBIN_K bk_df_lmhead_hs, "build/k_df_lmhead_q4_0_b7_hs.bin"
 INCBIN_K bk_df_topk,   "build/k_df_topk16.bin"
 INCBIN_K bk_df_merge,  "build/k_df_topk16_merge.bin"
 INCBIN_K bk_df_tapcopy, "build/k_df_tapcopy.bin"
+%ifdef FP8
+INCBIN_K bk_df_repack_q8,  "build/k_df_repack_q8_mfma.bin"
+INCBIN_K bk_df_absorb_v2,  "build/k_df_absorb_v3.bin"
+INCBIN_K bk_df_emb_pre_v2, "build/k_df_emb_pre_v3.bin"
+INCBIN_K bk_df_o_ffn_v2,   "build/k_df_o_ffn_v3.bin"
+INCBIN_K bk_df_dn_pre_v2,  "build/k_df_dn_pre_v3.bin"
+INCBIN_K bk_df_repack_fp8, "build/k_repack_bf16_to_fp8.bin"
+INCBIN_K bk_df_lmhead_fp8, "build/k_df_lmhead_fp8_b7_topk16.bin"
+%endif
 df_rel_blob:    db 'qwen4-dflash2/dflash2_gfx950_q8_0.bin',0
 
 section .bss
 alignb 8
 g_df_w:         resq 1          ; VRAM blob (df_pack.py layout)
 g_df_st:        resq 1          ; VRAM state (DF_ST_*)
+%ifdef FP8
+g_df_w_mfma:    resq 1          ; 100% lossless MFMA_Q8_128 shadow repack of DFlash2 Q8_0 matrices (boot 0.25 ms)
+g_df_lm_w_fp8:  resq 1          ; 248K MFMA-packed FP8 E4M3FN draft-only LM head (target g_output_w untouched BF16!)
+g_df_lm_w_sc:   resq 1          ; per-128-K BF16 scales [248320][16]
+%endif
 g_df_off:       resq 68         ; blob offset table (host copy)
 df_path:        resb 512
 df_stat:        resb 144
@@ -115,13 +157,26 @@ df_load_kernels:
     DF_LOAD_K DF_KS_GEMV,   bk_df_gemv
     DF_LOAD_K DF_KS_NORM,   bk_df_norm
     DF_LOAD_K DF_KS_CONV0,  bk_df_conv0
+%ifdef FP8
+    DF_LOAD_K DF_KS_ATTN_V3, bk_df_attn
+%else
     DF_LOAD_K DF_KS_ATTN,   bk_df_attn
+%endif
     DF_LOAD_K DF_KS_KVRING, bk_df_kvring
     DF_LOAD_K DF_KS_SELECT, bk_df_select
     DF_LOAD_K DF_KS_LMHEAD, bk_df_lmhead
     DF_LOAD_K DF_KS_TOPK,   bk_df_topk
     DF_LOAD_K DF_KS_MERGE,  bk_df_merge
     DF_LOAD_K DF_KS_TAPCOPY, bk_df_tapcopy
+%ifdef FP8
+    DF_LOAD_K DF_KS_REPACK_Q8,  bk_df_repack_q8
+    DF_LOAD_K DF_KS_ABSORB_V2,  bk_df_absorb_v2
+    DF_LOAD_K DF_KS_EMB_PRE_V2, bk_df_emb_pre_v2
+    DF_LOAD_K DF_KS_O_FFN_V2,   bk_df_o_ffn_v2
+    DF_LOAD_K DF_KS_DN_PRE_V2,  bk_df_dn_pre_v2
+    DF_LOAD_K DF_KS_REPACK_FP8, bk_df_repack_fp8
+    DF_LOAD_K DF_KS_LMHEAD_FP8, bk_df_lmhead_fp8
+%endif
     cmp byte [g_head_split],0
     je .ret
     DF_LOAD_K DF_KS_LMHEAD, bk_df_lmhead_hs
@@ -195,6 +250,14 @@ df_init:
     jz .nomem
     mov [g_df_st],rax
     mov rbx,rax
+    mov dword [rbx+DF_ST_BV_SCR+0x800],0
+    lea rdi,[rbx+DF_ST_CTR]
+    xor eax,eax
+    mov ecx,(90112 / 8)
+    rep stosq
+    lea rdi,[rbx+DF_ST_ATTN_WS]
+    mov ecx,(4096 / 8)
+    rep stosq
     mov dword [rbx+DF_ST_TOK],DF_MASK_TOK
     mov rax,[g_ka_base]
     mov [g_ka_ptr],rax
@@ -208,6 +271,60 @@ df_init:
     mov qword [r9+0x18],0
     mov qword [r9+0x20],0
     ENQ KSLOT_TOK_EMBED, Q4_N_EMBD, 256, 0, 1
+%ifdef FP8
+    ; Allocate & GPU-repack draft-only 248K FP8 E4M3FN LM head (0.25 ms; target g_output_w stays untouched BF16!)
+    mov rdi,0x1ED00000          ; 0x1E500000 (W_fp8) + 0x794000 (W_scale) rounded up
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_alloc
+    test rax,rax
+    jz .nomem
+    mov [g_df_lm_w_fp8],rax
+    lea rdx,[rax+0x1E500000]
+    mov [g_df_lm_w_sc],rdx
+    ALLOC_KA r9
+    mov [r9+0x00],rax
+    mov [r9+0x08],rdx
+    mov rax,[g_output_w]
+    mov [r9+0x10],rax
+    mov dword [r9+0x18],DF_V
+    mov dword [r9+0x1C],Q4_N_EMBD
+    ENQ DF_KS_REPACK_FP8, ((DF_V / 4) * 256), 256, 8192, 1
+    ; Allocate & GPU-repack all 33 DFlash2 Q8_0 matrices into 100% lossless MFMA_Q8_128 layout (0.256 ms!)
+    mov rdi,[df_stat+48]
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_alloc
+    test rax,rax
+    jz .nomem
+    mov [g_df_w_mfma],rax
+%macro DF_REPACK_Q8 4           ; idx, M, K, flags
+    ALLOC_KA r9
+    mov rax,[g_df_w_mfma]
+    add rax,[g_df_off+(%1)*8]
+    mov [r9+0x00],rax
+    mov rax,[g_df_w]
+    add rax,[g_df_off+(%1)*8]
+    mov [r9+0x08],rax
+    mov dword [r9+0x10],(%2)
+    mov dword [r9+0x14],(%3)
+    mov dword [r9+0x18],(%4)
+    mov dword [r9+0x1C],0
+    ENQ DF_KS_REPACK_Q8, (((%2) / 16) * 256), 256, 9216, 0
+%endmacro
+    DF_REPACK_Q8 0, 2048, 10240, 0
+    DF_REPACK_Q8 3, 256,  2048,  0
+    DF_REPACK_Q8 4, 2560, 2048,  0
+%assign _rl 0
+%rep 5
+%assign _rb (8 + 12 * _rl)
+    DF_REPACK_Q8 (_rb + 2),  512,   2048, 1
+    DF_REPACK_Q8 (_rb + 3),  2560,  2048, 0
+    DF_REPACK_Q8 (_rb + 6),  2048,  2048, 0
+    DF_REPACK_Q8 (_rb + 9),  512,   2048, 1
+    DF_REPACK_Q8 (_rb + 10), 12288, 2048, 0
+    DF_REPACK_Q8 (_rb + 11), 2048,  6144, 0
+%assign _rl (_rl + 1)
+%endrep
+%endif
     call kfd_sync
 .out:
     pop r14
@@ -239,6 +356,13 @@ df_init:
 %endif
     mov [r9+(%1)],rax
 %endmacro
+%ifdef FP8
+%macro DF_WM 2                  ; field offset, blob offset index (MFMA_Q8_128 repacked buffer)
+    mov rax,[g_df_w_mfma]
+    add rax,[g_df_off+(%2)*8]
+    mov [r9+(%1)],rax
+%endmacro
+%endif
 
 ; DF_GEMV y, Widx, x, M, K, y_stride, x_stride [, M1, y2]   (8 tokens, barrier)
 %macro DF_GEMV 7-9 0, 0
@@ -303,6 +427,25 @@ df_enq_absorb:
     mov r12d,edi
     mov r13d,esi
     push rdx
+%ifdef FP8
+    ; 1-dispatch DFlash2 Turbo v3 absorb: fused TAPS f32->Q8_1 + fc_proj + norm + abs_kv + XCD-local KV ring!
+    ALLOC_KA r9
+    DF_P  0x00, rbx+DF_ST_KR
+    DF_P  0x08, rbx+DF_ST_VR
+    DF_WM 0x10, 0
+    DF_P  0x18, rbx+DF_ST_TAPS
+    DF_W  0x20, 1
+    DF_WM 0x28, 4
+    DF_W  0x30, 5
+    DF_P  0x38, rbx+DF_ST_THNQ
+    DF_P  0x40, rbx+DF_ST_KV
+    DF_P  0x48, rbx+DF_ST_G
+    DF_P  0x50, rbx+DF_ST_CTR+0x0000
+    mov [r9+0x58],r12d
+    mov [r9+0x5C],r13d
+    pop qword [r9+0x60]
+    ENQ DF_KS_ABSORB_V2, (256 * 512), 512, 10240, 1
+%else
     ALLOC_KA r9
     DF_P 0x00, rbx+DF_ST_TAPSQ
     DF_P 0x08, rbx+DF_ST_TAPS
@@ -320,6 +463,7 @@ df_enq_absorb:
     mov [r9+0x24],r13d
     pop qword [r9+0x28]
     ENQ DF_KS_KVRING, (8 * 16 * 64), 64, 0, 1
+%endif
     pop r13
     pop r12
     pop rbx
@@ -336,6 +480,117 @@ df_enq_draft:
     mov r12d,edi                ; ring_end
     mov r14,rsi                 ; anchor ptr
     lea r13d,[rdi - 2048]       ; ring_begin (k_df_attn: max(0, .))
+%ifdef FP8
+    ; DFlash2 Turbo v3 15-dispatch 5-layer pipeline (fused anchor BF16 embed + XCC swizzle + full-VGPR W_gu prefetch!)
+    ; 1. Fused anchor BF16 embed + emb_norm + pre_attn_L0 (dyn + conv0 + qkv) -> DF_ST_QKV, DF_ST_DYN, DF_ST_H, DF_ST_X, DF_ST_XQ
+    ALLOC_KA r9
+    DF_P  0x00, rbx+DF_ST_QKV
+    DF_P  0x08, rbx+DF_ST_DYN
+    DF_P  0x10, rbx+DF_ST_H
+    DF_P  0x18, rbx+DF_ST_X
+    DF_P  0x20, rbx+DF_ST_XQ
+    mov [r9+0x28],r14
+    PREG r9+0x28, 4, 1
+    DF_P  0x30, rbx+DF_ST_MASK
+    DF_W  0x38, 8
+    DF_WM 0x40, 10
+    DF_W  0x48, 9
+    DF_WM 0x50, 11
+    DF_P  0x58, rbx+DF_ST_XINQ
+    DF_P  0x60, rbx+DF_ST_CTR+0x4000
+    mov rdx,[g_tok_embd_dev]
+    mov [r9+0x68],rdx
+    ENQ DF_KS_EMB_PRE_V2, (256 * 512), 512, 10240, 1
+%assign _i 0
+%rep 5
+%assign _b (8 + 12 * _i)
+    ; 2a. Hybrid 128/256-WG MFMA-HiLo FlashAttention v3
+    ALLOC_KA r9
+    DF_P 0x00, rbx+DF_ST_ATTQ
+    DF_P 0x08, rbx+DF_ST_QKV
+    DF_P 0x10, rbx+DF_ST_KR+_i*DF_RING
+    DF_P 0x18, rbx+DF_ST_VR+_i*DF_RING
+    DF_W 0x20, _b + 4
+    DF_W 0x28, _b + 5
+    mov [r9+0x30],r13d
+    mov [r9+0x34],r12d
+    PREG r9+0x30, 1, 0
+    PREG r9+0x34, 1, 0
+    DF_P 0x38, rbx+DF_ST_ATTN_WS
+    ENQ DF_KS_ATTN_V3, (256 * 512), 512, 81920, 1
+    ; 2b. Cross-sublayer fused o_proj + norm1 + dyn_f + conv0_f + gate_up + SwiGLU -> DF_ST_MQ
+    ALLOC_KA r9
+    DF_P  0x00, rbx+DF_ST_MQ
+    DF_P  0x08, rbx+DF_ST_DYN
+    DF_P  0x10, rbx+DF_ST_H
+    DF_P  0x18, rbx+DF_ST_H2
+    DF_P  0x20, rbx+DF_ST_ATTQ
+    DF_WM 0x28, _b + 6
+    DF_W  0x30, _b + 7
+    DF_W  0x38, _b + 1, 16384
+    DF_WM 0x40, _b + 9
+    DF_W  0x48, _b + 8
+    DF_WM 0x50, _b + 10
+    DF_P  0x58, rbx+DF_ST_G
+    DF_P  0x60, rbx+DF_ST_CTR+0x8000
+    DF_P  0x68, rbx+DF_ST_XINQ
+    ENQ DF_KS_O_FFN_V2, (256 * 512), 512, 16384, 1
+    ; 2c. Cross-sublayer fused down_proj + norm2 + [pre_attn_next (tm=1) | sel_hproj (tm=2)]
+    ALLOC_KA r9
+%if _i < 4
+    DF_P  0x00, rbx+DF_ST_QKV
+%else
+    DF_P  0x00, rbx+DF_ST_HP
+%endif
+    DF_P  0x08, rbx+DF_ST_DYN
+    DF_P  0x10, rbx+DF_ST_H2
+    DF_P  0x18, rbx+DF_ST_H
+    DF_P  0x20, rbx+DF_ST_X
+    DF_P  0x28, rbx+DF_ST_XQ
+    DF_P  0x30, rbx+DF_ST_MQ
+    DF_WM 0x38, _b + 11
+%if _i < 4
+    DF_W  0x40, _b + 12
+    DF_W  0x48, _b + 8, 16384
+    DF_WM 0x50, _b + 14
+    DF_W  0x58, _b + 13
+    DF_WM 0x60, _b + 15
+    DF_P  0x68, rbx+DF_ST_G
+    DF_P  0x70, rbx+DF_ST_CTR+0xC000
+    mov dword [r9+0x78],1
+    mov dword [r9+0x7C],0
+%else
+    DF_W  0x40, 2
+    DF_W  0x48, _b + 8, 16384
+    DF_WM 0x50, 3
+    mov qword [r9+0x58],0
+    mov qword [r9+0x60],0
+    DF_P  0x68, rbx+DF_ST_G
+    DF_P  0x70, rbx+DF_ST_CTR+0xC000
+    mov dword [r9+0x78],2
+    mov dword [r9+0x7C],0
+%endif
+    ENQ DF_KS_DN_PRE_V2, (256 * 512), 512, 10240, 1
+%assign _i _i + 1
+%endrep
+    ; 3. 1-dispatch 248K FP8 E4M3FN Draft LM Head + Fused Exact Top-16 (DF_ST_HP already computed by L=4 tm=2!)
+    ALLOC_KA r9
+    DF_P 0x00, rbx+DF_ST_TV
+    DF_P 0x08, rbx+DF_ST_TI
+    mov rax,[g_df_lm_w_fp8]
+    mov [r9+0x10],rax
+    mov rax,[g_df_lm_w_sc]
+    mov [r9+0x18],rax
+    DF_P 0x20, rbx+DF_ST_X+8192
+    DF_P 0x28, rbx+DF_ST_PV
+    DF_P 0x30, rbx+DF_ST_PI
+    DF_P 0x38, rbx+DF_ST_CTR+0x10000
+    mov dword [r9+0x40],DF_V
+    mov dword [r9+0x44],Q4_N_EMBD
+    mov dword [r9+0x48],512
+    mov dword [r9+0x4C],16
+    ENQ DF_KS_LMHEAD_FP8, (512 * 256), 256, 31232, 1
+%else
     ; anchor embedding (row 0 of the block; rows 1..7 = mask embedding)
     ALLOC_KA r9
     DF_P 0x00, rbx+DF_ST_EMB
@@ -421,6 +676,7 @@ df_enq_draft:
     mov dword [r9+0x28],16
     mov dword [r9+0x2C],0
     ENQ DF_KS_MERGE, (7 * 64), 64, 0, 1
+%endif
     ; candidate selector: codebooks = blob off[6] / off[7]
     ALLOC_KA r9
     mov [r9+0x00],r14
@@ -433,7 +689,26 @@ df_enq_draft:
     DF_W 0x28, 6
     DF_W 0x30, 7
     mov dword [r9+0x38],DF_V
+%if %isdef(FP8) && %isdef(SAMPLING)
+    DF_P 0x40, rbx+DF_ST_Q
+    xor eax,eax
+    cmp byte [g_smp_on],0
+    je .df_sel_gr
+    mov eax,[g_smp_scale]
+.df_sel_gr:
+    mov [r9+0x48],eax
+    mov dword [r9+0x4C],0
+    mov rax,[g_smp_seed]
+    add rax,[g_smp_req]
+    mov [r9+0x50],rax
+    mov rax,[g_state]
+    add rax,ACT_STEP_STATE
+    mov [r9+0x58],rax
+    DF_P 0x60, rbx+DF_ST_CTR+0x14000
+    ENQ DF_KS_SELECT, (25 * 512), 512, 13312, 1
+%else
     ENQ DF_KS_SELECT, 64, 64, 124992, 1
+%endif
     pop r14
     pop r13
     pop r12

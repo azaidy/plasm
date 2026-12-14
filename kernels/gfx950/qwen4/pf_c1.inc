@@ -99,6 +99,9 @@ PFREG PF_Q8D,   2560            ; k_hc_pre_mix Q8_1 out (unused)
 PFREG PF_PICK,  32
 PFREG PF_MISC,  64              ; MoE: cnt [256] at +0, off [257] at +1024, tiles at +4096
 PFREG PF_IQK,   2560            ; QSA index q / k projection (f32 [640])
+%ifdef DRAFT_DF2
+PFREG PF_DF_TAPS, 40960         ; DFlash2 prefill taps: f32 [PF_TMAX][5 * 2048]
+%endif
 %assign PF_GQAWS PF_OFF         ; k_pf_gqa workspace: counters at +0 (zero), O at +0x100000
 %assign PF_SIZE (PF_GQAWS + 0x100000 + PF_GQA_B * 0x80000)
 %define PF_DUMP_SIZE 0x14000000 ; 320 MiB: 40 x 128 rows or 10240 rows x 32 KiB
@@ -1089,8 +1092,8 @@ pf_mtp:
 ; ----------------------------------------------------------------------------
 ; qwen4_prefill_c1(edi = n) -> eax = first output token (same register / stack
 ; frame as qwen4_forward_token: the last row ends in its head path). n > PF_TMAX:
-; chunks of PF_TMAX rows (pf_p0 = 0, PF_TMAX, ..); chunks past the first: QSA index q,
-; k_idx_select -DPFR and the masked GQA (k_gqa_gate_fast -DPFWS -DLONG -DIDX) per PF_GQA_B rows
+; rows 0 .. PF_TMAX - 1 only (returns; the caller runs the rest token by token:
+; QSA sparse attention from position 2051)
 ; ----------------------------------------------------------------------------
 qwen4_prefill_c1:
     push rbx
@@ -1122,6 +1125,35 @@ qwen4_prefill_c1:
     mov rsi,[r15+Q4Layer.hc_attn_down_inject]
     mov rdx,[r15+Q4Layer.hc_attn_up]
     call pf_hcmix
+%ifdef DRAFT_DF2
+    ; Capture pre-attention PF_CUR of layers 20, 24, 28, 32, 36 into PF_DF_TAPS[0..T-1][col*2048]
+    mov eax,r14d
+    sub eax,20
+    cmp eax,16
+    ja .pf_no_dftap
+    test eax,3
+    jnz .pf_no_dftap
+    shl eax,11                  ; col * 8192 B
+    lea rdx,[r12+PF_DF_TAPS]
+    add rdx,rax
+    ALLOC_KA r9
+    mov [r9+0x00],rdx
+    lea rdx,[r12+PF_CUR]
+    mov [r9+0x08],rdx
+    mov dword [r9+0x10],40960
+    mov dword [r9+0x14],8192
+    mov qword [r9+0x18],0       ; contiguous T rows
+    mov edx,r13d
+    shl edx,9                   ; T * 512 (2 WGs/row)
+    mov rdi,[g_code_vram]
+    add rdi,DF_KS_TAPCOPY
+    mov rsi,r9
+    mov ecx,256
+    xor r8d,r8d
+    mov r9d,1
+    call kfd_enqueue
+.pf_no_dftap:
+%endif
     cmp dword [r15+Q4Layer.is_full_attn],0
     jne .attn
     call pf_gdn
@@ -1148,11 +1180,16 @@ qwen4_prefill_c1:
     mov ecx,r13d
     call pf_dump_copy
 %endif
-    call kfd_sync               ; one sync per layer: the kernarg ring restarts
+    mov eax,r14d
+    and eax,3
+    cmp eax,3
+    jne .pf_layer_nosync
+    call kfd_sync               ; sync every 4 layers: keeps kernarg ring <= 512 slots even with QSA sparse prefill
     test rax,rax
     js .err
     mov rax,[g_ka_base]
     mov [g_ka_ptr],rax
+.pf_layer_nosync:
     add r15,Q4Layer_size
     inc r14d
     cmp r14d,Q4_N_LAYER
@@ -1162,7 +1199,7 @@ qwen4_prefill_c1:
     add eax,r13d
     cmp eax,[pf_n]
     jb .no_last
-    ALLOC_KA r9                ; last row -> ACT_RES_HC (pf_mtp reuses PF_RES)
+    ALLOC_KA r9                 ; last row -> ACT_RES_HC (pf_mtp reuses PF_RES)
     lea rax,[rbx+ACT_RES_HC]
     mov [r9+0x00],rax
     lea eax,[r13-1]
@@ -1173,6 +1210,64 @@ qwen4_prefill_c1:
     ENQ KSLOT_COPY_F32, (Q4_HC_DIM / 4), 256, 0, 1
 .no_last:
     mov r14d,r13d               ; T
+%ifdef DRAFT_DF2
+    ; DFlash2: absorb all T prefill rows (chunks of 8) from PF_DF_TAPS into drafter KV ring
+    xor ecx,ecx                 ; chunk-relative row = 0
+.pf_df_lp:
+    cmp ecx,r14d
+    jae .mtp_done
+    mov eax,r14d
+    sub eax,ecx
+    cmp eax,8
+    jbe .pf_df_n_ok
+    mov eax,8
+.pf_df_n_ok:
+    push rcx
+    push rax
+    ; Copy eax rows (eax * 10240 floats) from PF_DF_TAPS + row*40960 -> g_df_st + DF_ST_TAPS
+    ALLOC_KA r9
+    mov rdx,[g_df_st]
+    add rdx,DF_ST_TAPS
+    mov [r9+0x00],rdx
+    imul rdx,rcx,40960
+    add rdx,r12
+    add rdx,PF_DF_TAPS
+    mov [r9+0x08],rdx
+    imul edx,eax,10240
+    mov [r9+0x10],edx
+    shr edx,2                   ; floats / 4 (k_copy_f32 does 4 floats/thread)
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_COPY_F32
+    mov rsi,r9
+    mov ecx,256
+    xor r8d,r8d
+    mov r9d,1
+    call kfd_enqueue
+    pop rsi                     ; n (1..8)
+    pop rdi                     ; chunk-relative row
+    push rdi
+    add edi,[pf_p0]             ; absolute pos0 = pf_p0 + row
+    xor edx,edx                 ; state = 0 (explicit pos0, n)
+    call df_enq_absorb
+    pop rcx
+    add ecx,8
+    cmp ecx,r14d
+    jae .pf_df_sync
+    test ecx,255                ; sync every 256 tokens (32 chunks <= 512 kernarg slots)
+    jnz .pf_df_lp
+.pf_df_sync:
+    push rcx
+    call kfd_sync
+    test rax,rax
+    js .pf_df_err
+    mov rax,[g_ka_base]
+    mov [g_ka_ptr],rax
+    pop rcx
+    jmp .pf_df_lp
+.pf_df_err:
+    pop rcx
+    jmp .err
+%else
     mov eax,[pf_n]
     dec eax
     sub eax,[pf_p0]
@@ -1186,6 +1281,7 @@ qwen4_prefill_c1:
     js .err
     mov rax,[g_ka_base]
     mov [g_ka_ptr],rax
+%endif
 .mtp_done:
     add r14d,[pf_p0]
     cmp r14d,[pf_n]

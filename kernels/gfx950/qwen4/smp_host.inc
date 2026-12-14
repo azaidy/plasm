@@ -9,8 +9,8 @@
 ; The first token: the last prefill position runs the B = 4 head (x stride 0)
 ; and k_sample with one row and no draft.
 ; ============================================================================
-%if !(B_VERIFY == 4) || %isdef(B8_HALVES) || %isdef(N_SEQ) || %isdef(DRAFT_DF2)
-%error "SAMPLING: only the c = 1 MTP-3 (B = 4) path"
+%if !(B_VERIFY == 4) || %isdef(N_SEQ) || ((%isdef(B8_HALVES) || %isdef(DRAFT_DF2)) && !%isdef(FP8))
+%error "SAMPLING: only the c = 1 MTP-3 (B = 4) or FP8 DFlash2 (B = 8) path"
 %endif
 
 section .rodata
@@ -174,6 +174,16 @@ smp_enq:
     mov [r9+0x08],rdx
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x10],rdx
+%if %isdef(FP8) && %isdef(B8_HALVES)
+    test edi,edi
+    jz .smp_p1_buf
+    mov rax,[g_state]
+    lea rdx,[rax+ACT_LOGITS_B8]
+    mov [r9+0x08],rdx
+    lea rdx,[rax+ACT_CMAX_B8]
+    mov [r9+0x10],rdx
+.smp_p1_buf:
+%endif
     mov rax,[g_state]
     lea rdx,[rax+ACT_STEP_STATE]
     mov [r9+0x18],rdx
@@ -193,11 +203,32 @@ smp_enq:
     mov [r9+0x40],rax
     mov [r9+0x48],esi
     mov dword [r9+0x4C],0       ; request (c = 1)
+%if %isdef(FP8) && %isdef(DRAFT_DF2)
+    xor eax,eax
+    xor ecx,ecx
+    test edi,edi
+    jz .smp_no_dfq
+    mov rdx,[g_df_st]
+    lea rax,[rdx+DF_ST_Q]
+    lea rcx,[rdx+DF_ST_BV_SCR]
+.smp_no_dfq:
+    mov [r9+0x50],rax
+    mov [r9+0x58],rcx
+%endif
     lea edx,[rdi + 1]           ; rows: n_draft + 1, or 1
     test edi,edi
     jnz .rows
     mov edx,1
 .rows:
+%if %isdef(FP8) && %isdef(DRAFT_DF2)
+    shl edx,8
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_SAMPLE
+    mov rsi,r9
+    mov ecx,256
+    mov r8d,33792
+    mov r9d,1
+%else
     shl edx,6
     mov rdi,[g_code_vram]
     add rdi,KSLOT_SAMPLE
@@ -205,4 +236,5 @@ smp_enq:
     mov ecx,64
     mov r8d,34816
     mov r9d,1
+%endif
     jmp kfd_enqueue

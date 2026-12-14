@@ -204,14 +204,35 @@ endstruc
 %if Q4_MAX_SEQ == 2048
 %define Q4_KV_SHIFT         21
 %elif Q4_MAX_SEQ == 4096 || Q4_MAX_SEQ == 8192
-%if B_VERIFY != 4 || %isdef(N_SEQ) || %isdef(DRAFT_DF2)
-%error "Q4_MAX_SEQ > 2048: c = 1 MTP_K = 3 build only"
+%if %isdef(N_SEQ) || (B_VERIFY != 4 && !(B_VERIFY == 8 && %isdef(FP8)))
+%error "Q4_MAX_SEQ > 2048: c = 1 MTP_K = 3 (or FP8 MTP_K = 7) build only"
 %endif
 %if Q4_MAX_SEQ == 8192
 %define Q4_KV_SHIFT         23
 %else
 %define Q4_KV_SHIFT         22
 %endif
+%if B_VERIFY == 8
+%undef ST_KV_V
+%undef ACT_TOK_HIST
+%undef ACT_H_TRUNK
+%undef ST_TOTAL_SIZE
+; B = 8, Q4_MAX_SEQ = 8192:
+;   group 0 slots 0..7: 0x00000000 .. 0x20000000
+;   half 0 acts + IDX:  0x22000000 .. 0x23440000 (ACT_H_TRUNK moved past IDX_MASK!)
+;   ST_KV_K (11 x 8M):  0x24000000 .. 0x29800000
+;   ST_GROUP1 (8 x 64M):0x2C000000 .. 0x4C000000
+;   half 1 acts (+2A0M):0x4C000000 .. 0x4D440000
+;   ST_KV_V (11 x 8M):  0x4E000000 .. 0x53800000
+;   ACT_LOGITS_B8 (8M): 0x54000000 .. 0x54800000
+;   ACT_CMAX_B8 (64K):  0x54800000 .. 0x54810000
+%define ACT_TOK_HIST        0x23080000  ; u32[Q4_MAX_SEQ] (32 KiB)
+%define ACT_H_TRUNK         0x23400000  ; float[8 * 8192] (256 KiB, clear of IDX_LAYER/IDX_MASK)
+%define ST_KV_V             0x4E000000
+%define ACT_LOGITS_B8       0x54000000  ; float[8 * 248320] (~8 MiB contiguous)
+%define ACT_CMAX_B8         0x54800000  ; float[8 * 1940] (~64 KiB contiguous)
+%define ST_TOTAL_SIZE       0x55000000
+%else
 %undef ST_KV_V
 %undef ACT_TOK_HIST
 %undef ST_TOTAL_SIZE
@@ -219,6 +240,7 @@ endstruc
 %define ST_KV_V             0x34000000
 %define ACT_TOK_HIST        0x23080000  ; u32[Q4_MAX_SEQ] (32 KiB)
 %define ST_TOTAL_SIZE       (ST_KV_V + 11 * (1 << Q4_KV_SHIFT))
+%endif
 %else
 %error "Q4_MAX_SEQ must be 2048, 4096 or 8192"
 %endif
@@ -339,16 +361,43 @@ endstruc
 %endif
 %ifdef FP8_OR_SAMPLING
 %undef KSLOT_CODE_SIZE
-%define KSLOT_CODE_SIZE         0xD8000     ; ranges: main 0x8C000, B 0x90000, C 0xA0000, A 0xA8000, D 0xAC000, F 0xB0000, H 0xC8000
+%define KSLOT_CODE_SIZE         0x100000    ; ranges: main 0x8C000..0xCFFFF, B8 0xD0000-0xFFFFF
 %endif
 %ifdef FP8                      ; 0x90000-0x9FFFF: BF16 dense kernels
 %define KSLOT_BFX_B4            0x90000     ; 8 KiB (k_gemv_bf16x: BF16 GEMV, B = 4, 7.4 KiB)
 %define KSLOT_BFX_KS            0x92000     ; 4 KiB (k_gemv_bf16x -DKS: B = 4, K = 512, 3.7 KiB)
+%define KSLOT_HC_FUSED_BF16     0x93000     ; 8 KiB (k_hc_fused_bf16: 1-dispatch 256-WG 128-VGPR HC dn+up, 5.1 KiB)
 %define KSLOT_HC_DN_BF16        0x95000     ; 4 KiB (k_hc_dn_b4 -DBF16, 2.0 KiB)
 %define KSLOT_HC_UP_BF16        0x96000     ; 4 KiB (k_hc_up_c8_b4 -DBF16, 2.8 KiB)
 %define KSLOT_GDN_NG_F32        0x97000     ; 4 KiB (k_gdn_norm_gate_q8 -DF32OUT, 0.4 KiB)
 %define KSLOT_DELTA128_F32      0x98000     ; 4 KiB (k_delta128 -DF32OUT: B = 1 forward_token GDN, 1.2 KiB)
 %define KSLOT_HC_NORM_8K        0x99000     ; 4 KiB (k_hc_norm -DD8K: FP8 MTP pre_fc_norm_hidden, 1 x 8192, 2.6 KiB)
+%define KSLOT_GDN_CONV_DELTA_F32 0x9A000    ; 8 KiB (k_gdn_conv_delta_b4 -DF32OUT: fused norm+gate, 4.9 KiB)
+%define KSLOT_BFX_CC2           0x9C000     ; 8 KiB (k_gemv_bf16x -DCC2: 128-VGPR 2x-occ BF16 GEMV, 5.2 KiB)
+%define KSLOT_PLE_GATE_FP8      0x9E000     ; 4 KiB (k_ple_gate_b8: B=4 batched Layer 1 PLE gate)
+%define KSLOT_PLE_CONV4         0x9F000     ; 4 KiB (k_ple_conv8 -DB4: B=4 batched Layer 1 PLE conv+add)
+%define KSLOT_RTR_DEDUP_FP8     0xA8000     ; 8 KiB (k_router_select_dedup_b4 -DFP8X: pre-quant x + U)
+%define KSLOT_MOE_GUDN_FP8      0xAA000     ; 8 KiB (k_moe_gudn_fp8: 1-dispatch fused 256-WG GU+DN)
+%define KSLOT_BF16_B8_LM        0xD0000     ; 12 KiB (k_gemv_bf16_b8_v2 LM head)
+%define KSLOT_BF16_B8_M2        0xD3000     ; 12 KiB (k_gemv_bf16_b8_v2 qkvz+ssm_ba)
+%define KSLOT_BF16_B8_Q         0xD6000     ; 12 KiB (k_gemv_bf16_b8_v2 Q)
+%define KSLOT_BF16_B8_M3        0xD9000     ; 8 KiB  (k_gemv_bf16_b8_v2 ssm_out/O)
+%define KSLOT_GDN_CONV_DELTA_B8_F32 0xDB000 ; 8 KiB  (k_gdn_conv_delta_b4 -DB8 -DF32OUT)
+%define KSLOT_HC_FUSED_BF16_B8  0xDD000     ; 8 KiB  (k_hc_fused_bf16_b8)
+%define KSLOT_KV_IQK_B8         0xDF000     ; 4 KiB  (k_kv_iqk_b8)
+%define KSLOT_QK_NORM_ROPE_IDX_B8 0xE0000   ; 4 KiB  (k_qk_norm_rope_idx_b8)
+%define KSLOT_IDX_SELECT_B8     0xE1000     ; 8 KiB  (k_idx_select_b8)
+%define KSLOT_GQA_IDX_B8        0xE3000     ; 12 KiB (k_gqa_idx_b8)
+%define KSLOT_FFN_FP8_B8        0xE6000     ; 20 KiB (k_ffn_fp8_b8, 16.96 KiB)
+%define KSLOT_PLE_FUSED_B8      0xEB000     ; 4 KiB  (k_ple_fused_b8, 3.95 KiB)
+%define KSLOT_TOK_PLE_B8        0xEC000     ; 2 KiB  (k_tok_ple_b8, 1.10 KiB)
+%define KSLOT_HC_COMBINE_B8     0xEC800     ; 2 KiB  (k_hc_combine_b8, 0.80 KiB)
+%define KSLOT_BF16_B8_M3_F32    0xED000     ; 8 KiB  (k_gemv_bf16_b8_m3_fast -DX_BF16=0 -DSK2=1 for Full-Attn O)
+%define KSLOT_GDN_CONV_DELTA_B8_LAZY 0xEF000 ; 8 KiB (k_gdn_conv_delta_b8_lazy, 6.91 KiB, 1-state decode)
+%define KSLOT_QKV_IQK_B8        0xF1000     ; 8 KiB  (k_qkv_iqk_b8, 7.67 KiB)
+%define KSLOT_QK_GQA_DENSE_B8   0xF3000     ; 12 KiB (k_qk_gqa_dense_b8, 9.02 KiB)
+%define KSLOT_GQA_IDX_B8_V2     0xF6000     ; 20 KiB (k_gqa_idx_b8_v2, 17.44 KiB)
+%define KSLOT_PLE_L1_FUSED_B8   0xFB000     ; 8 KiB  (k_ple_l1_fused_b8, 7.32 KiB)
 %endif
 %ifdef SAMPLING
 %define KSLOT_SAMPLE            0xAC000     ; 16 KiB (0xAC000-0xAFFFF: k_sample, 5.5 KiB)
@@ -401,7 +450,7 @@ endstruc
 %define IDX_QK              0x233D0000  ; f32 [4][640] index q / k projection
 %define IDX_Q               0x233D4000  ; fp8 [4][4][128] index q; f32 inv_freq[32] at +0x800 (host, init)
 %define IDX_WS              0x233D8000  ; f32 [4][2048] block scores; u32 [4] counters at +0x8000 (zero at init)
-%define IDX_MASK            0x233E1000  ; [4][512 B] block masks (verify / prefill)
-%define IDX_MASK_MTP        0x233E1800  ; [512 B] MTP draft 1 mask (drafts 2, 3 reuse it)
+%define IDX_MASK            0x233E1000  ; [4][4096 B] block masks + u32 sel[512] at +512 (verify / prefill)
+%define IDX_MASK_MTP        0x233E5000  ; [4096 B] MTP draft 1 mask (drafts 2, 3 reuse it)
 %define IDX_SPARSE_POS      2051        ; first position with (p + 1) / 4 > 512 blocks
 %endif

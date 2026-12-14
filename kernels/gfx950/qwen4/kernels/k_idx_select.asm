@@ -38,8 +38,8 @@ times (256 - 64) db 0
     C4_S_ADD_U32         15, 12, 13                 ; p
     C4_S_ADD_U32         16, 15, R_IMM(1)
     C4_S_LSHR_B32        16, 16, R_IMM(2)           ; s16 = V
-    C4_S_LSHL_B32        22, 13, R_IMM(9)
-    C4_S_ADD_U32         10, 10, 22                 ; mask row of tok
+    C4_S_LSHL_B32        22, 13, R_IMM(12)
+    C4_S_ADD_U32         10, 10, 22                 ; mask row of tok (4096 B stride)
     C4_S_ADDC_U32        11, 11, R_IMM(0)
     C4_S_MOV_B32_LIT     22, 512
     C4_S_CMP_GT_U32      16, 22
@@ -295,6 +295,9 @@ times (256 - 64) db 0
     C4_HAZ_VALU_SGPR_LANESEL
     C4_V_WRITELANE_B32   64, 70, R_IMM(2 * _k)
     C4_V_WRITELANE_B32   64, 71, R_IMM(2 * _k + 1)
+    C4_S_BCNT1_I32_B64   68, 70                     ; selected block count in (slot _k, wave)
+    C4_V_MOV_B32         50, 68
+    C4_DS_WRITE_B32      51, 50, (L_HIST + 512 + 16 * _k)
 %assign _k (_k + 1)
 %endrep
     ; lanes 0..15: word 8 (l >> 1) + 2 wave + (l & 1)
@@ -305,12 +308,50 @@ times (256 - 64) db 0
     C4_V_ADD_U32         3, R_VSRC(3), 4
     C4_S_LSHL_B32        24, 17, R_IMM(3)
     C4_V_ADD_U32         3, 24, 3
+    C4_S_MOV_B64         30, S_EXEC
     C4_S_MOV_B32_LIT     S_EXEC_LO, 0xFFFF
     C4_S_MOV_B32         S_EXEC_HI, R_IMM(0)
     C4_GLOBAL_STORE_DWORD 3, 64, 10, 256, 0
+    C4_S_MOV_B64         S_EXEC, 30
+    ; ---- emit sorted u32 sel[512] at mask + 512 (for O(1) sparse GQA gather) ----
+    C4_S_WAITCNT_LGKMCNT 0
+    C4_S_BARRIER
+    C4_V_LSHLREV_B32     3, R_IMM(2), 1
+    C4_DS_READ_B32       50, 3, (L_HIST + 512)
+    C4_S_WAITCNT_LGKMCNT 0
+    C4_V_MOV_B32         61, R_VSRC(50)
+%assign _s 1
+%rep 4
+    C4_HAZ_DPP
+    C4_VOP2_DPP          0x34, 61, 61, 61, DPP_ROW_SHR(_s), 0xF, 0xF, 0
+%assign _s (_s * 2)
+%endrep
+    C4_HAZ_DPP
+    C4_VOP2_DPP          0x34, 61, 61, 61, DPP_ROW_BCAST15, 0xA, 0xF, 0
+    C4_V_SUB_U32         62, R_VSRC(61), 50         ; exclusive prefix of selected counts
+    C4_S_LSHL_B32        24, 17, R_IMM(6)           ; wave * 64
+%assign _k 0
+%rep 8
+    C4_S_ADD_U32         25, 17, R_IMM(4 * _k)
+    C4_HAZ_READLANE
+    C4_V_READLANE_B32    26, 62, 25                 ; base pos in sel[512]
+    C4_V_READLANE_B32    70, 64, R_IMM(2 * _k)
+    C4_V_READLANE_B32    71, 64, R_IMM(2 * _k + 1)
+    C4_V_MBCNT_LO_U32_B32 63, 70, R_IMM(0)
+    C4_V_MBCNT_HI_U32_B32 63, 71, R_VSRC(63)
+    C4_V_ADD_U32         63, 26, 63
+    C4_V_LSHLREV_B32     63, R_IMM(2), 63           ; pos * 4
+    C4_S_ADD_U32_LIT     27, 24, (256 * _k)         ; 256*_k + 64*wave
+    C4_V_ADD_U32         65, 27, 1                  ; block id
+    C4_S_MOV_B64         S_EXEC, 70
+    C4_GLOBAL_STORE_DWORD 63, 65, 10, 512, 0
+    C4_S_MOV_B64         S_EXEC, 30
+%assign _k (_k + 1)
+%endrep
     C4_S_CMP_EQ_U32      17, R_IMM(0)
     C4_S_CBRANCH_SCC0    .exit
     C4_S_MOV_B32         S_EXEC_LO, R_IMM(1)
+    C4_S_MOV_B32         S_EXEC_HI, R_IMM(0)
     C4_V_MOV_B32         5, 16
     C4_V_MOV_B32         3, R_IMM(0)
     C4_GLOBAL_STORE_DWORD 3, 5, 10, 0, 0            ; V

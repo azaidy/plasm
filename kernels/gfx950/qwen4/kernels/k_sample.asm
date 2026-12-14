@@ -47,7 +47,11 @@ bits 64
 %define V_CM      8             ; v8..v38: chunk-max keys, chunk = lane + 64 j
 %define V_E       64            ; v64..v95: 16 chunks x 2 logits
 
+%ifdef DF_Q
+CDNA4_KERNEL_DESC 256, 88, 34816, 124, 96, 0x80
+%else
 CDNA4_KERNEL_DESC 256, 80, 34816, 120, 96, 0x80
+%endif
 times (256 - 64) db 0
 
 ; ordered u32 key of an f32 in place (total order of the floats): f ^ (f < 0 ? ~0 : 1 << 31)
@@ -91,6 +95,9 @@ times (256 - 64) db 0
 
     C4_S_LOAD_DWORDX16   4, 0, 0                    ; s4..s19
     C4_S_LOAD_DWORDX4    20, 0, 0x40                ; s20 seed_lo s21 seed_hi s22 pos0 s23 req
+%ifdef DF_Q
+    C4_S_LOAD_DWORDX2    92, 0, 0x50                ; s[92:93] = q_buf (7 x 128 B) or 0
+%endif
     C4_S_WAITCNT_LGKMCNT 0
     C4_S_LOAD_DWORD      24, 10, 0                  ; P (n_draft = 0: unused, the state pointer is valid)
     C4_S_MOV_B32_LIT     27, 0x80000000
@@ -433,6 +440,69 @@ times (256 - 64) db 0
     C4_S_MOV_B32         62, R_IMM(32)              ; rd = none
     C4_S_CMP_EQ_U32      26, R_NEG(1)
     C4_S_CBRANCH_SCC1    .resample                  ; bonus row
+%ifdef DF_Q
+    ; Exact lossless Leviathan et al. rejection sampling with DFlash2 draft q(x):
+    ; accept iff u * q(d) < p(d), else sample from norm(max(0, p(x) - q(x))).
+    C4_S_OR_B32          74, 92, 93
+    C4_S_CMP_EQ_U32      74, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .no_dfq
+    C4_S_LSHL_B32        74, 2, R_IMM(7)            ; row * 128
+    C4_S_ADD_U32         74, 92, 74
+    C4_S_ADDC_U32        75, 93, R_IMM(0)           ; s[74:75] = q_buf + row*128
+    C4_V_CMP_E64         C4_OP_CMP_LT_U32, 36, R_VSRC(0), R_IMM(16)
+    C4_V_MOV_B32         119, R_NEG(1)
+    C4_V_MOV_B32         120, R_IMM(0)
+    C4_S_AND_SAVEEXEC_B64 46, 36
+    C4_GLOBAL_LOAD_DWORD 119, 1, 74, 0,  0          ; q_id[0..15]
+    C4_GLOBAL_LOAD_DWORD 120, 1, 74, 64, 0          ; q_prob[0..15]
+    C4_S_MOV_B64         S_EXEC, 46
+    ; Normalize target weights w_r -> p_r = w_r / W (kept lanes only)
+    C4_V_RCP_F32         121, 61                    ; 1 / W
+    C4_HAZ_TRANS
+    C4_V_MUL_F32         107, R_VSRC(107), 121
+    C4_V_CNDMASK_B32_E64 107, R_IMM(0), R_VSRC(107), 58
+    C4_S_WAITCNT_VMCNT   0
+    ; Look up q_d = q(d) in q_id[0..15]
+    C4_V_CMP_E64         C4_OP_CMP_EQ_U32, 36, R_VSRC(119), 26
+    C4_S_MOV_B32_LIT     76, 0xFFFF
+    C4_S_MOV_B32         77, R_IMM(0)
+    C4_S_AND_B64         36, 36, 76
+    C4_S_MOV_B32         78, R_IMM(0)               ; q_d = 0.0 if not in q_id
+    C4_S_CBRANCH_SCC0    .dfq_qd_ok
+    C4_S_FF1_I32_B64     76, 36
+    C4_HAZ_READLANE
+    C4_V_READLANE_B32    78, 120, 76                ; s78 = q_d
+.dfq_qd_ok:
+    ; Look up p_d = p(d) in kept target tokens
+    C4_V_CMP_E64         C4_OP_CMP_EQ_U32, 36, R_VSRC(105), 26
+    C4_S_AND_B64         36, 36, 58
+    C4_S_CBRANCH_SCC0    .dfq_reject                ; d not in target support -> p_d = 0
+    C4_S_FF1_I32_B64     62, 36
+    C4_HAZ_READLANE
+    C4_V_READLANE_B32    63, 107, 62                ; s63 = p_d
+    C4_V_MUL_F32         113, 78, 111               ; u * q_d
+    C4_V_CMP_E64         C4_OP_CMP_LT_F32, 36, R_VSRC(113), 63
+    C4_S_AND_B64         36, 36, S_EXEC
+    C4_S_MOV_B32         64, 26
+    C4_S_CBRANCH_SCC1    .store                     ; ACCEPTED! (exact prob min(1, p_d/q_d))
+.dfq_reject:
+    ; Subtract q(id_r) from p_r for all 16 draft candidates, then clamp max(0, p_r - q_r)
+    C4_S_MOV_B32         48, R_IMM(0)
+.dfq_sub:
+    C4_HAZ_READLANE
+    C4_V_READLANE_B32    44, 119, 48                ; q_id[c]
+    C4_V_READLANE_B32    45, 120, 48                ; q_prob[c]
+    C4_V_CMP_E64         C4_OP_CMP_EQ_U32, 36, R_VSRC(105), 44
+    C4_V_SUBREV_F32      121, 45, 107               ; p_r - q_prob[c]
+    C4_V_CNDMASK_B32_E64 107, R_VSRC(107), R_VSRC(121), 36
+    C4_S_ADD_U32         48, 48, R_IMM(1)
+    C4_S_CMP_LT_U32      48, R_IMM(16)
+    C4_S_CBRANCH_SCC1    .dfq_sub
+    C4_V_MAX_F32         107, R_IMM(0), 107         ; max(0, p_r - q_r)
+    C4_S_MOV_B32         62, R_IMM(32)              ; rd = none (already subtracted q!)
+    C4_S_BRANCH          .resample
+.no_dfq:
+%endif
     C4_V_CMP_E64         C4_OP_CMP_EQ_U32, 36, R_VSRC(105), 26
     C4_S_AND_B64         36, 36, 58
     C4_S_CBRANCH_SCC0    .resample                  ; draft not kept: p = 0
@@ -447,6 +517,9 @@ times (256 - 64) db 0
     ; W' = sum of kept w without rd (rank order), target = v * W'
     C4_V_MOV_B32         114, R_IMM(0)
     C4_S_MOV_B32         48, R_IMM(0)
+%ifdef DF_Q
+    C4_S_MOV_B32         65, R_IMM(0)               ; default = last nonzero residual lane (or 0)
+%endif
 .w2:
     C4_S_CMP_GE_U32      48, 60
     C4_S_CBRANCH_SCC1    .w2_done
@@ -454,11 +527,17 @@ times (256 - 64) db 0
     C4_S_CBRANCH_SCC1    .w2_skip
     C4_V_READLANE_B32    44, 107, 48
     C4_V_ADD_F32         114, 44, 114
+%ifdef DF_Q
+    C4_S_CMP_EQ_U32      44, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .w2_skip
+    C4_S_MOV_B32         65, 48
+%endif
 .w2_skip:
     C4_S_ADD_U32         48, 48, R_IMM(1)
     C4_S_BRANCH          .w2
 .w2_done:
     C4_V_MUL_F32         115, R_VSRC(112), 114
+%ifndef DF_Q
     ; default: last kept r != rd (or 0)
     C4_S_SUB_U32         65, 60, R_IMM(1)
     C4_S_CMP_EQ_U32      65, 62
@@ -467,6 +546,7 @@ times (256 - 64) db 0
     C4_S_CBRANCH_SCC1    .def_ok
     C4_S_SUB_U32         65, 65, R_IMM(1)
 .def_ok:
+%endif
     C4_V_MOV_B32         116, R_IMM(0)
     C4_S_MOV_B32         48, R_IMM(0)
 .w3:

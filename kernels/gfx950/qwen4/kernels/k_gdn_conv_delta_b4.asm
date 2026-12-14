@@ -45,6 +45,11 @@
 bits 64
 %include "c4_extra_attn.inc"
 %include "pf_runahead.inc"
+%ifdef F32OUT
+%macro C4_GLOBAL_ATOMIC_ADD 6
+    C4_GLOBAL 0x42, %1, %2, %3, %4, %5, %6
+%endmacro
+%endif
 
 %define L_QK    0           ; [t][256] conv out: q[hk][0..127], k[hk][0..127]
 %define L_V     4096        ; [c][t]   conv out v[hv][tile*16 + c] (16 x 16 B)
@@ -163,7 +168,9 @@ bits 64
 %endrep
 %endmacro
 
-%ifdef B8
+%if %isdef(B8) && %isdef(F32OUT)
+CDNA4_KERNEL_DESC 256, 128, LDS_SZ, 200, 104, 0x80
+%elifdef B8
 CDNA4_KERNEL_DESC 256, 128, LDS_SZ, 200, 100, 0x80
 %else
 CDNA4_KERNEL_DESC 256, 128, LDS_SZ, 192, 100, 0x80
@@ -195,7 +202,10 @@ times (256 - 64) db 0
     C4_S_LSHL_B32        49, 48, R_IMM(14)
     C4_S_ADD_U32         20, 20, 49
     C4_S_WAITCNT_LGKMCNT 0
-%ifdef B8
+%if %isdef(B8) && %isdef(F32OUT)
+    C4_S_MOV_B32         100, R_IMM(0)              ; s100 = pass (s[4:5] is out_f32!)
+    C4_S_MOV_B32         101, 20                    ; s101 = saved S tile offset
+%elifdef B8
     C4_S_MOV_B32         5, R_IMM(0)                ; s5 = pass (out_q8 is unused)
 %endif
 
@@ -262,7 +272,11 @@ times (256 - 64) db 0
     C4_S_MOV_B64         S_EXEC, 94
     ; S loads last: phase 0 waits only for the conv inputs (vmcnt in issue order)
 %ifdef B8                           ; pass 1: S = S_3 of pass 0 (in VGPRs); the same vmcnt count
+%ifdef F32OUT
+    C4_S_CMP_EQ_U32      100, R_IMM(0)
+%else
     C4_S_CMP_EQ_U32      5, R_IMM(0)
+%endif
     C4_S_CBRANCH_SCC0    .b8_sdummy
 %endif
 %assign _i 0
@@ -606,6 +620,152 @@ times (256 - 64) db 0
 %assign _j (_j + 1)
 %endrep
 
+%ifdef F32OUT
+    ; Fused F32OUT path: compute u_0..3 and out_0..3 FIRST, store pre-norm out (4 tiny SC1 stores)
+    ; and signal the per-head last-arriver atomic BEFORE the 32 heavy S_out stores!
+    ; That way the 8th tile's norm+gate overlaps with S_out writeback and never stalls on S_out.
+%assign _t 0
+%rep 4
+    %if _t == 0
+        C4_V_MUL_F32     V_W, R_VSRC(V_G), P_V
+    %else
+        C4_V_MUL_F32     V_W, R_VSRC(CF_GA + _t - 1), (P_V + _t)
+    %endif
+%assign _s 0
+%rep _t
+    C4_V_FMAC_F32        V_W, R_VSRC(CF_CK + KKP(_s, _t)), (V_U + _s)
+%assign _s (_s + 1)
+%endrep
+    C4_V_MUL_F32         V_M, R_VSRC(CF_AL + _t), (P_VV + _t)
+    C4_V_FMA_F32         (V_U + _t), R_VSRC(CF_NB + _t), R_VSRC(V_W), R_VSRC(V_M)
+%assign _t (_t + 1)
+%endrep
+    ; out_t = rq_t (gamma_t Q_t + sum_{s<t} CQ(s,t) u_s + KQ(t,t) u_t)
+%assign _t 0
+%rep 4
+    %if _t == 0
+        C4_V_MUL_F32     (V_O + _t), R_VSRC(V_G), (P_V + 4)
+    %else
+        C4_V_MUL_F32     (V_O + _t), R_VSRC(CF_GA + _t - 1), (P_V + 4 + _t)
+    %endif
+%assign _s 0
+%rep _t
+    C4_V_FMAC_F32        (V_O + _t), R_VSRC(CF_CQ + KKP(_s, _t)), (V_U + _s)
+%assign _s (_s + 1)
+%endrep
+    C4_V_FMAC_F32        (V_O + _t), (S_KQ + KQP(_t, _t)), (V_U + _t)
+    C4_V_MUL_F32         (V_O + _t), (S_RQ + _t), (V_O + _t)
+%assign _t (_t + 1)
+%endrep
+    ; Wave 0 stores the 4 pre-norm outputs (SC1) and signals per-head last-arriver BEFORE S_out stores!
+    C4_S_CMP_LG_U32      48, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .f32_s_upd
+    C4_V_CMP_GT_U32      R_IMM(16), 9
+    C4_S_AND_SAVEEXEC_B64 94, S_VCC
+    C4_S_ADD_U32         22, 6, 51
+    C4_S_ADDC_U32        23, 7, R_IMM(0)
+%assign _t 0
+%rep 4
+    C4_GLOBAL_STORE_DWORD 2, (V_O + _t), 22, 0, CPOL_SC1
+    %if _t < 3
+    C4_S_ADD_U32_LIT     22, 22, 32768
+    C4_S_ADDC_U32        23, 23, R_IMM(0)
+    %endif
+%assign _t (_t + 1)
+%endrep
+    C4_S_MOV_B64         S_EXEC, 94
+    C4_S_WAITCNT_VMCNT   0
+    C4_S_LOAD_DWORDX2    24, 0, 0x78                ; s[24:25] = gdn_ctr (u32[32] pass 0, +128 pass 1)
+    C4_S_LSHL_B32        26, 3, R_IMM(2)            ; hv * 4
+%ifdef B8
+    C4_S_LSHL_B32        22, 100, R_IMM(7)          ; pass * 128
+    C4_S_ADD_U32         26, 26, 22
+%endif
+    C4_V_MOV_B32         V_M, 26
+    C4_V_MOV_B32         V_W, R_IMM(1)
+    C4_S_WAITCNT_LGKMCNT 0
+    C4_V_CMP_EQ_U32      R_IMM(0), 9
+    C4_S_AND_SAVEEXEC_B64 94, S_VCC
+    C4_GLOBAL_ATOMIC_ADD V_R, V_M, V_W, 24, 0, CPOL_SC0 | CPOL_SC1
+    C4_S_WAITCNT_VMCNT   0
+    C4_V_AND_B32         V_R, R_IMM(7), V_R
+    C4_V_MOV_B32         V_M, R_IMM(0)
+    C4_DS_WRITE_B32      V_M, V_R, 0                ; LDS[0] = old & 7
+    C4_S_MOV_B64         S_EXEC, 94
+.f32_s_upd:
+    ; Now update and store all 4 S_out[t] checkpoints across all 4 waves!
+%assign _t 0
+%rep 4
+%assign _i 0
+%rep 8
+    C4_V_MUL_F32         (V_S + _i), R_VSRC(V_G + _t), (V_S + _i)
+    C4_V_FMAC_F32        (V_S + _i), R_VSRC(V_K + 8 * _t + _i), (V_U + _t)
+%assign _i (_i + 1)
+%endrep
+    C4_S_ADD_U32         98, (52 + 2 * _t), 20
+    C4_S_ADDC_U32        99, (53 + 2 * _t), R_IMM(0)
+%assign _i 0
+%rep 8
+    C4_GLOBAL_STORE_DWORD 1, (V_S + _i), 98, (_i * 512), 0
+%assign _i (_i + 1)
+%endrep
+%assign _t (_t + 1)
+%endrep
+    C4_S_WAITCNT_LGKMCNT 0
+    C4_S_BARRIER
+    C4_V_MOV_B32         10, R_IMM(0)
+    C4_DS_READ_B32       12, 10, 0
+    C4_S_WAITCNT_LGKMCNT 0
+    C4_HAZ_READLANE
+    C4_V_READFIRSTLANE_B32 26, R_VSRC(12)
+    C4_S_CMP_EQ_U32      26, R_IMM(7)
+    C4_S_CBRANCH_SCC0    .done
+    ; 8th tile: wave s48 = token t (0..3), lanes v9 = 0..63 (exact k_gdn_norm_gate_q8 -DF32OUT)
+    C4_V_LSHLREV_B32     1, R_IMM(2), 9             ; v1 = lane * 4
+    C4_S_LSHL_B32        20, 48, R_IMM(14)          ; t * 16384
+    C4_S_LSHL_B32        22, 3, R_IMM(9)            ; hv * 512
+    C4_S_ADD_U32         20, 20, 22
+    C4_S_ADD_U32         4, 4, 20
+    C4_S_ADDC_U32        5, 5, R_IMM(0)             ; out_f32 += t*16384 + hv*512
+    C4_S_LSHL_B32        20, 48, R_IMM(15)
+    C4_S_ADD_U32_LIT     20, 20, 16384
+    C4_S_ADD_U32         20, 20, 22
+    C4_S_ADD_U32         6, 6, 20
+    C4_S_ADDC_U32        7, 7, R_IMM(0)             ; qkv_conv += t*32768 + 16384 + hv*512
+    C4_S_MUL_I32_LIT     20, 48, 49152
+    C4_S_ADD_U32         20, 20, 22
+    C4_S_ADD_U32         8, 8, 20
+    C4_S_ADDC_U32        9, 9, R_IMM(0)             ; z += t*49152 + hv*512
+    C4_GLOBAL_LOAD_DWORD 2,  1, 6,  0,   CPOL_SC1   ; out[l]
+    C4_GLOBAL_LOAD_DWORD 3,  1, 6,  256, CPOL_SC1   ; out[l + 64]
+    C4_GLOBAL_LOAD_DWORD 6,  1, 18, 0,   0          ; ssm_norm[l]
+    C4_GLOBAL_LOAD_DWORD 7,  1, 18, 256, 0          ; ssm_norm[l + 64]
+    C4_GLOBAL_LOAD_DWORD 10, 1, 8,  0,   0          ; z[l]
+    C4_GLOBAL_LOAD_DWORD 11, 1, 8,  256, 0          ; z[l + 64]
+    C4_S_WAITCNT_VMCNT   0
+    C4_V_MUL_F32         14, R_VSRC(2), 2
+    C4_V_FMAC_F32        14, R_VSRC(3), 3
+    C4_WAVE64_SUM_F32    14, 15
+    C4_V_MUL_F32_LIT     14, 0x3C000000, 14
+    C4_V_ADD_F32_LIT     14, 0x358637BD, 14
+    C4_V_RSQ_F32         14, R_VSRC(14)
+    C4_HAZ_TRANS
+%assign _c 0
+%rep 2
+    C4_V_MUL_F32         (2+_c), R_VSRC(2+_c), 14
+    C4_V_MUL_F32         (2+_c), R_VSRC(2+_c), (6+_c)
+    C4_V_MUL_F32_LIT     (10+_c), 0xBFB8AA3B, (10+_c)
+    C4_V_EXP_F32         (10+_c), R_VSRC(10+_c)
+    C4_HAZ_TRANS
+    C4_V_ADD_F32         (10+_c), R_F1, (10+_c)
+    C4_V_RCP_F32         (10+_c), R_VSRC(10+_c)
+    C4_HAZ_TRANS
+    C4_V_MUL_F32         (2+_c), R_VSRC(2+_c), (10+_c)
+%assign _c (_c + 1)
+%endrep
+    C4_GLOBAL_STORE_DWORD 1, 2, 4, 0,   0
+    C4_GLOBAL_STORE_DWORD 1, 3, 4, 256, 0
+%else
     ; per token: w_t = gamma_t P_t + sum_{s<t} CK(s,t) u_s ; u_t = alpha_t v_t - alpha_t rk_t w_t
     ; then S_t = g_t S_{t-1} + k_t[row] u_t and the S_out[t] stores (start the stores early)
 %assign _t 0
@@ -673,8 +833,51 @@ times (256 - 64) db 0
     %endif
 %assign _t (_t + 1)
 %endrep
+%endif
 .done:
-%ifdef B8   ; pass 1 = tokens 4..7 (half 1): S_in = S_3 (VGPRs), conv state = x1..x3 of half 0,
+%if %isdef(B8) && %isdef(F32OUT)
+    C4_S_CMP_EQ_U32      100, R_IMM(0)
+    C4_S_CBRANCH_SCC0    .b8_end
+    C4_S_MOV_B32         100, R_IMM(1)
+    C4_S_MOV_B64         S_EXEC, R_NEG(1)
+    C4_S_WAITCNT_VMCNT   0
+    C4_S_BARRIER                                    ; pass 0 LDS reads are done
+    C4_S_MOV_B32         20, 101                    ; restore S tile offset
+    ; Restore v1 = (rho << 12) | (c << 2) (clobbered by 8th tile norm+gate)
+    C4_V_LSHRREV_B32     1, R_IMM(4), 9
+    C4_V_LSHLREV_B32     1, R_IMM(12), 1
+    C4_V_AND_B32         3, R_IMM(15), 9
+    C4_V_LSHLREV_B32     2, R_IMM(2), 3
+    C4_V_OR_B32          1, R_VSRC(1), 2
+    C4_S_LOAD_DWORDX8    4, 0, 0                    ; reload clean out_f32, qkv_conv, z, ba
+    C4_S_WAITCNT_LGKMCNT 0
+    C4_S_LSHL_B32        26, 3, R_IMM(2)            ; hv * 4
+    C4_S_ADD_U32         10, 10, 26
+    C4_S_ADDC_U32        11, 11, R_IMM(0)
+    C4_S_MOV_B64         60, 84
+    C4_S_MOV_B64         66, 86
+    C4_S_MOV_B64         68, 88
+%assign _r 4
+%rep 4
+    C4_S_ADD_U32_LIT     _r, _r, 0x2A000000
+    C4_S_ADDC_U32        (_r + 1), (_r + 1), R_IMM(0)
+%assign _r (_r + 2)
+%endrep
+%assign _r 52
+%rep 4
+    C4_S_ADD_U32_LIT     _r, _r, 0x10000000
+    C4_S_ADDC_U32        (_r + 1), (_r + 1), R_IMM(0)
+%assign _r (_r + 2)
+%endrep
+%assign _t 0
+%rep 4
+    C4_S_LOAD_DWORD      (72 + _t), 10, (_t * 256)
+    C4_S_LOAD_DWORD      (76 + _t), 10, (_t * 256 + 128)
+%assign _t (_t + 1)
+%endrep
+    C4_S_BRANCH          .b8_p2
+.b8_end:
+%elifdef B8   ; pass 1 = tokens 4..7 (half 1): S_in = S_3 (VGPRs), conv state = x1..x3 of half 0,
             ; activations + ACT_H1_OFF, S_out[t] + 4 slots (0x10000000)
     C4_S_CMP_EQ_U32      5, R_IMM(0)
     C4_S_CBRANCH_SCC0    .b8_end

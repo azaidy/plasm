@@ -83,7 +83,7 @@ bits 64
 ; in the B = 1 kernel (same partials, same merge): the output is bit-identical.
 CDNA4_KERNEL_DESC 256, 80, LDS_BYTES, 256, 64, 0x80
 %elifdef IDX
-CDNA4_KERNEL_DESC 256, 64, LDS_BYTES, 256, 64, 0x80
+CDNA4_KERNEL_DESC 256, 64, LDS_BYTES, 256, 76, 0x80
 %elifdef LONG
 CDNA4_KERNEL_DESC 256, 56, LDS_BYTES, 256, 64, 0x80
 %else
@@ -136,14 +136,31 @@ times (256 - 64) db 0
     C4_S_ADD_U32         14, 14, 20                 ; L = seq_len + tok
 %ifdef IDX
     C4_S_MOV_B32         49, R_IMM(0)               ; s49 = V of the mask (0: dense)
+    C4_S_MOV_B32         55, R_IMM(0)               ; s55 = 1: sparse gathered sub-chunk
     C4_S_OR_B32          33, 50, 51
     C4_S_CMP_EQ_U32      33, R_IMM(0)
     C4_S_CBRANCH_SCC1    .idx_nomask_ptr
-    C4_S_LSHL_B32        33, 20, R_IMM(9)
+    C4_S_LSHL_B32        33, 20, R_IMM(12)          ; tok * 4096 B
     C4_S_ADD_U32         50, 50, 33                 ; s[50:51] = mask row of tok
     C4_S_ADDC_U32        51, 51, R_IMM(0)
     C4_S_LOAD_DWORD      49, 50, 0
+    C4_S_WAITCNT_LGKMCNT 0
 .idx_nomask_ptr:
+    C4_S_CMP_EQ_U32      49, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .idx_dense_setup
+    ; ---- sparse gather setup: 512 selected blocks (32 WGs x 16 blocks = 64 keys/WG) + tail ----
+    C4_S_MOV_B32         55, R_IMM(1)               ; sparse gathered sub-chunk 0
+    C4_S_MOV_B32         22, R_IMM(0)               ; t0 = 0 (K/V base stays at kvh * 512)
+    C4_S_MOV_B32         23, R_IMM(64)              ; nvalid = 64
+    C4_S_MOV_B32         24, R_IMM(32)              ; nch = 32 WGs/head
+    C4_S_LSHL_B32        52, 49, R_IMM(2)           ; 4 * V
+    C4_S_SUB_U32         52, 14, 52                 ; tail = L - 4*V (0..5)
+    C4_S_ADD_U32         46, 52, R_IMM(64)          ; 64 + tail for WG 31
+    C4_S_CMP_EQ_U32      18, R_IMM(31)
+    C4_S_CSELECT_B32     46, 46, R_IMM(64)          ; WGs 0..30: 64 keys (1 sub-chunk!)
+    C4_S_MOV_B32         48, R_IMM(0)               ; first sub-chunk
+    C4_S_BRANCH          .idx_setup_done
+.idx_dense_setup:
 %endif
 %ifdef B8                           ; -DB8 (k_gqa_gate_fast_b8.bin): WGs >= 256 = half 1 (tok 4..7):
     C4_S_CMP_LT_U32      20, R_IMM(4)               ; wg - 256, tk - 8, out / Q / gate / ws + ACT_H1_OFF
@@ -187,6 +204,9 @@ times (256 - 64) db 0
     C4_S_MIN_U32         23, 23, R_IMM(64)          ; nvalid of the sub-chunk
     C4_S_MOV_B32         48, R_IMM(0)               ; 0: first sub-chunk
 %endif
+%ifdef IDX
+.idx_setup_done:
+%endif
     C4_S_SUB_U32         31, 23, R_IMM(1)           ; nvalid - 1
     C4_S_LSHR_B32        26, 25, R_IMM(1)           ; kq = w >> 1 (PV key quarter)
     C4_S_AND_B32         27, 25, R_IMM(1)           ; dh = w & 1 (PV d-half)
@@ -226,6 +246,27 @@ times (256 - 64) db 0
     C4_S_LSHL_B32        33, 25, R_IMM(3)           ; 8w
     C4_V_ADD_U32         3, 33, 3
     C4_V_MIN_U32         3, 31, 3                   ; K row = min(8w + 4kh + i, nvalid-1)
+%ifdef IDX
+    C4_S_CMP_EQ_U32      55, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .idx_k_dense
+    ; Load V's 4 u32 block IDs into s[64:67] (sel[16*c + 4*kq .. +3])
+    C4_S_LSHL_B32        53, 18, R_IMM(6)           ; c * 64
+    C4_S_LSHL_B32        54, 26, R_IMM(4)           ; kq * 16
+    C4_S_ADD_U32         54, 53, 54
+    C4_S_ADD_U32         56, 50, 54
+    C4_S_ADDC_U32        57, 51, R_IMM(0)
+    C4_S_LOAD_DWORDX4    64, 56, 512
+    ; Load K's block ID for this lane: sel[16*c + (k_local >> 2)]
+    C4_V_LSHRREV_B32     2, R_IMM(2), 3             ; b_loc (0..15)
+    C4_V_LSHLREV_B32     2, R_IMM(2), 2             ; b_loc * 4
+    C4_V_ADD_U32         2, 53, 2                   ; c * 64 + b_loc * 4
+    C4_V_AND_B32         3, R_IMM(3), 3             ; sk = k_local & 3
+    C4_GLOBAL_LOAD_DWORD 62, 2, 50, 512, 0          ; blk_id
+    C4_S_WAITCNT         0, 0
+    C4_V_LSHL_ADD_U32    3, R_VSRC(62), R_IMM(2), R_VSRC(3) ; actual_key = blk_id*4 + sk
+    C4_V_AND_B32         2, R_IMM(3), 1             ; restore v2 = lane & 3 for v55 below!
+.idx_k_dense:
+%endif
     C4_V_LSHL_ADD_U32    54, R_VSRC(3), R_IMM(11), R_VSRC(57)   ; v54 = K offset
     C4_V_LSHRREV_B32     54, R_IMM(1), 54           ; bf16 KV: row * 1024 + ds * 8
     C4_V_LSHLREV_B32     2, R_IMM(10), 2            ; i*1024
@@ -263,6 +304,25 @@ times (256 - 64) db 0
 %ifndef NS                          ; NS: all waves load V (uniform vmcnt)
     C4_S_CMP_GE_U32      30, 23                     ; PV wave without valid keys?
     C4_S_CBRANCH_SCC1    .v_issued
+%endif
+%ifdef IDX
+    C4_S_CMP_EQ_U32      55, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .idx_v_dense
+%assign _k 0
+%rep 16
+%assign _sp (36 + 2 * (_k & 1))
+    C4_S_LSHL_B32        33, (64 + (_k >> 2)), R_IMM(2)
+%if (_k & 3) != 0
+    C4_S_ADD_U32         33, 33, R_IMM(_k & 3)
+%endif
+    C4_S_LSHL_B32        33, 33, R_IMM(10)
+    C4_S_ADD_U32         _sp, 10, 33
+    C4_S_ADDC_U32        (_sp + 1), 11, R_IMM(0)
+    C4_GLOBAL_LOAD_DWORDX2 (194 + 4 * _k), 56, _sp, 0, 0
+%assign _k (_k + 1)
+%endrep
+    C4_S_BRANCH          .v_issued
+.idx_v_dense:
 %endif
     GQA_V_LOADS
 .v_issued:
@@ -361,20 +421,6 @@ times (256 - 64) db 0
 %endif
 %ifdef LONG
 .long_qk:
-%endif
-%ifdef IDX                          ; sub-chunk keys s22 .. s22 + 63 = blocks B0 = s22 >> 2 .. B0 + 15
-    C4_S_WAITCNT_LGKMCNT 0
-    C4_S_MOV_B32         55, R_IMM(0)               ; s55 = 1: mask bits in s53
-    C4_S_LSHR_B32        52, 22, R_IMM(2)
-    C4_S_CMP_GE_U32      52, 49                     ; B0 >= V (also V = 0): all keys on
-    C4_S_CBRANCH_SCC1    .idx_noload
-    C4_S_MOV_B32         55, R_IMM(1)
-    C4_S_LSHR_B32        54, 22, R_IMM(7)
-    C4_S_LSHL_B32        54, 54, R_IMM(2)
-    C4_S_ADD_U32         56, 50, 54
-    C4_S_ADDC_U32        57, 51, R_IMM(0)
-    C4_S_LOAD_DWORD      53, 56, 256                ; word B0 >> 5
-.idx_noload:
 %endif
     C4_S_CMP_GE_U32      45, 23                     ; QK wave without valid keys?
     C4_S_CBRANCH_SCC1    .qk_skip
@@ -488,35 +534,6 @@ times (256 - 64) db 0
 %assign _k (_k + 1)
 %endrep
 .no_mask:
-%ifdef IDX
-    C4_S_CMP_EQ_U32      55, R_IMM(0)
-    C4_S_CBRANCH_SCC1    .idx_nomask
-    C4_S_AND_B32         54, 52, R_IMM(16)
-    C4_S_LSHR_B32        53, 53, 54                 ; bits of blocks B0 .. B0 + 15
-    C4_S_SUB_U32         54, 49, 52                 ; V - B0 >= 1
-    C4_S_CMP_GE_U32      54, R_IMM(16)
-    C4_S_CBRANCH_SCC1    .idx_bits
-    C4_S_MOV_B32_LIT     56, 0xFFFF
-    C4_S_LSHL_B32        56, 56, 54
-    C4_S_OR_B32          53, 53, 56                 ; blocks >= V (tail): on
-.idx_bits:
-    C4_V_AND_B32         63, R_IMM(7), 1
-    C4_V_LSHLREV_B32     63, R_IMM(1), 63           ; block of keys 0..3 of the lane: 2 (lane & 7)
-%assign _h 0
-%rep 2
-    C4_V_BFE_U32         3, 53, R_VSRC(63), R_IMM(1)
-    C4_V_CMP_EQ_U32      R_IMM(0), 3
-    C4_HAZ_VALU_SGPR
-%assign _k 0
-%rep 4
-    C4_V_CNDMASK_B32     (12 + 4 * _h + _k), R_VSRC(12 + 4 * _h + _k), 52
-%assign _k (_k + 1)
-%endrep
-    C4_V_ADD_U32         63, R_IMM(1), 63
-%assign _h (_h + 1)
-%endrep
-.idx_nomask:
-%endif
     C4_V_MAX3_F32        2, R_VSRC(12), R_VSRC(13), R_VSRC(14)
     C4_V_MAX3_F32        2, R_VSRC(2), R_VSRC(15), R_VSRC(16)
     C4_V_MAX3_F32        2, R_VSRC(2), R_VSRC(17), R_VSRC(18)
@@ -699,15 +716,28 @@ times (256 - 64) db 0
     C4_S_CBRANCH_SCC1    .long_last
     ; next 64 keys: s23 / s31 / K, V base / v54, then K, V loads and QK
     C4_S_SUB_U32         46, 46, R_IMM(64)
-%ifdef IDX
-    C4_S_ADD_U32         22, 22, R_IMM(64)          ; first key of the sub-chunk
-%endif
     C4_S_MIN_U32         23, 46, R_IMM(64)
     C4_S_SUB_U32         31, 23, R_IMM(1)
+%ifdef IDX
+    C4_S_CMP_EQ_U32      55, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .idx_next_dense
+    ; WG 31 transitioning from gathered sub-chunk 0 to contiguous tail keys 4*V .. L-1!
+    C4_S_MOV_B32         55, R_IMM(0)
+    C4_S_LSHL_B32        33, 49, R_IMM(12)          ; (4 * V) * 1024 bytes
+    C4_S_ADD_U32         8, 8, 33
+    C4_S_ADDC_U32        9, 9, R_IMM(0)
+    C4_S_ADD_U32         10, 10, 33
+    C4_S_ADDC_U32        11, 11, R_IMM(0)
+    C4_S_BRANCH          .idx_next_ptr_done
+.idx_next_dense:
+%endif
     C4_S_ADD_U32_LIT     8, 8, 0x10000              ; + 64 keys * 1024 B
     C4_S_ADDC_U32        9, 9, R_IMM(0)
     C4_S_ADD_U32_LIT     10, 10, 0x10000
     C4_S_ADDC_U32        11, 11, R_IMM(0)
+%ifdef IDX
+.idx_next_ptr_done:
+%endif
     C4_V_LSHRREV_B32     3, R_IMM(5), 1
     C4_V_LSHLREV_B32     3, R_IMM(2), 3             ; 4*kh
     C4_V_AND_B32         2, R_IMM(3), 1

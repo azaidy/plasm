@@ -46,10 +46,21 @@ bits 64
 
 %define NT      4
 %define RG      4
+%ifdef W2
+%define WG_TH   128
+%define LNW     1
+%else
+%define WG_TH   256
+%define LNW     2
+%endif
 %ifdef KS
 %define CC      1
 %define KUL     9
 %define NI      1               ; K = 512
+%elifdef CC2
+%define CC      2
+%define KUL     10
+%define NI      4               ; 4 staging chunks per pass (32 VGPRs -> NVGPR=128 = 2x occ!)
 %else
 %define CC      4
 %define KUL     11
@@ -62,6 +73,22 @@ bits 64
 ; ---- VGPRs ----
 %define V_LOFF  1               ; lane * 16
 %define V_XA    2               ; x LDS read address
+%ifdef CC2
+%define V_J     3
+%define V_JH    4
+%define V_TOK   5
+%define V_BV    6
+%define V_BI    7
+%define V_T     8               ; temps v8..v13 (prologue/staging)
+%define V_U     8               ; temps v8..v12 (epilogue/head)
+%define V_ACC   16              ; 16 accumulators v16..v31
+%define V_SA    16              ; LDS write addrs v16..v19 (staging only)
+%define V_X     32              ; 32 VGPRs v32..v63
+%define V_ST    32              ; 32 VGPRs v32..v63 (NI=4 x 8)
+%define V_WB0   64              ; 32 VGPRs v64..v95
+%define V_WB1   96              ; 32 VGPRs v96..v127
+%assign NVGPR   128
+%else
 %define V_T     3               ; temps v3..v15
 %define V_ACC   16              ; 16 accumulators; staging: x offsets / LDS addresses
 %define V_SA    16
@@ -83,8 +110,9 @@ bits 64
 %assign V_BI    (V_J + 4)
 %assign V_U     (V_J + 5)        ; temps V_U .. V_U+4
 %assign NVGPR   (V_J + 10)
+%endif
 
-CDNA4_KERNEL_DESC 256, 120, (NT * 8192), NVGPR, 100, 0x80
+CDNA4_KERNEL_DESC 256, 120, (NT * 8192), NVGPR, 104, 0x80
 times (256 - 64) db 0
 
 ; SGPRs: s[4:5] y1, s[6:7] W1, s[8:9] x1, s10 M, s11 K, s12 ystride, s13 xs1,
@@ -353,7 +381,7 @@ times (256 - 64) db 0
     C4_S_ADD_U32         87, 10, 76
     C4_S_SUB_U32         87, 87, R_IMM(1)
     C4_S_LSHR_B32        87, 87, 31                 ; G
-    C4_S_LSHL_B32        29, 2, R_IMM(2)
+    C4_S_LSHL_B32        29, 2, R_IMM(LNW)
     C4_S_ADD_U32         29, 29, 28                 ; gw
     C4_S_MUL_I32         30, 29, 15                 ; g0
     C4_S_CMP_EQ_U32      90, R_IMM(0)
@@ -392,7 +420,84 @@ times (256 - 64) db 0
     C4_S_SUB_U32         86, 27, R_IMM(3)           ; log2(K/8)
     C4_S_SUB_U32         34, R_IMM(0), 22           ; -K1 (staging only)
 
-    ; --- x staging loads: chunk idx = tid + 256 i: t = idx >> log2(K/8), k = 8 (idx & (K/8 - 1)) ---
+    ; --- x staging loads: chunk idx = base + tid + WG_TH*i: t = idx >> log2(K/8), k = 8 (idx & (K/8 - 1)) ---
+%ifdef CC2
+    C4_S_MOV_B32         98, R_IMM(0)               ; pass base chunk idx (step = NI * WG_TH)
+.st_pass:
+%assign _i 0
+%rep NI
+    C4_S_ADD_U32_LIT     31, 98, (WG_TH * _i)
+    C4_V_ADD_U32         V_T, 31, 0                 ; idx
+    C4_V_LSHRREV_B32     V_T + 1, 86, V_T           ; t
+    C4_V_AND_B32         V_T + 2, 85, V_T
+    C4_V_LSHLREV_B32     V_T + 2, R_IMM(3), V_T + 2 ; k
+    C4_V_LSHLREV_B32     V_T + 3, R_IMM(13), V_T + 1
+    C4_V_LSHL_ADD_U32    (V_SA + _i), R_VSRC(V_T + 2), R_IMM(1), R_VSRC(V_T + 3)   ; LDS t*8192 + 2k
+    C4_V_CMP_GT_U32      84, V_T                    ; idx < NC
+    C4_V_CMP_E64         C4_OP_CMP_GT_U32, 80, 22, R_VSRC(V_T + 2)       ; k < K1
+    C4_S_AND_B64         80, 80, S_VCC
+    C4_S_AND_SAVEEXEC_B64 88, 80
+    C4_V_MUL_LO_U32      V_T + 4, R_VSRC(V_T + 1), 13
+    C4_V_LSHL_ADD_U32    V_T + 4, R_VSRC(V_T + 2), R_IMM(2), R_VSRC(V_T + 4)
+    C4_GLOBAL_LOAD_DWORDX4 (V_ST + 8 * _i), V_T + 4, 8, 0, 0
+    C4_GLOBAL_LOAD_DWORDX4 (V_ST + 8 * _i + 4), V_T + 4, 8, 16, 0
+    C4_S_MOV_B64         S_EXEC, 88
+    C4_S_CMP_EQ_U32      37, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .nox2_%[_i]
+    C4_V_CMP_E64         C4_OP_CMP_LE_U32, 80, 22, R_VSRC(V_T + 2)       ; k >= K1
+    C4_S_AND_B64         80, 80, S_VCC
+    C4_S_AND_SAVEEXEC_B64 88, 80
+    C4_V_MUL_LO_U32      V_T + 4, R_VSRC(V_T + 1), 23
+    C4_V_ADD_U32         V_T + 5, 34, V_T + 2       ; k - K1
+    C4_V_LSHL_ADD_U32    V_T + 4, R_VSRC(V_T + 5), R_IMM(2), R_VSRC(V_T + 4)
+    C4_GLOBAL_LOAD_DWORDX4 (V_ST + 8 * _i), V_T + 4, 20, 0, 0
+    C4_GLOBAL_LOAD_DWORDX4 (V_ST + 8 * _i + 4), V_T + 4, 20, 16, 0
+    C4_S_MOV_B64         S_EXEC, 88
+.nox2_%[_i]:
+%assign _i (_i + 1)
+%endrep
+    C4_S_ADD_U32_LIT     99, 98, (NI * WG_TH)
+    C4_S_CMP_LT_U32      99, 84
+    C4_S_CBRANCH_SCC1    .st_mid_wait
+    ; Last pass: issue first two W units now so they fly while x converts!
+    C4_S_CMP_EQ_U32      73, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .pre_w0
+    C4_S_MOV_B32         77, R_IMM(0)
+    ISSUE                V_WB0
+    C4_S_CMP_EQ_U32      73, R_IMM(1)
+    C4_S_CBRANCH_SCC1    .pre_w1
+    C4_S_MOV_B32         77, R_IMM(1)
+    ISSUE                V_WB1
+    C4_S_WAITCNT_VMCNT   (2 * NL)
+    C4_S_BRANCH          .st_conv
+.pre_w1:
+    C4_S_WAITCNT_VMCNT   NL
+    C4_S_BRANCH          .st_conv
+.pre_w0:
+.st_mid_wait:
+    C4_S_WAITCNT_VMCNT   0
+.st_conv:
+%assign _i 0
+%rep NI
+    C4_S_ADD_U32_LIT     31, 98, (WG_TH * _i)
+    C4_V_ADD_U32         V_T, 31, 0
+    C4_V_CMP_GT_U32      84, V_T
+    C4_S_AND_SAVEEXEC_B64 88, S_VCC
+%assign _c 0
+%rep 4
+    C4_V_CVT_PK_BF16_F32 (V_ST + 8 * _i + _c), R_VSRC(V_ST + 8 * _i + 2 * _c), R_VSRC(V_ST + 8 * _i + 2 * _c + 1)
+%assign _c (_c + 1)
+%endrep
+    C4_DS_WRITE_B128     (V_SA + _i), (V_ST + 8 * _i), 0
+    C4_S_MOV_B64         S_EXEC, 88
+%assign _i (_i + 1)
+%endrep
+    C4_S_MOV_B32         98, 99
+    C4_S_CMP_LT_U32      98, 84
+    C4_S_CBRANCH_SCC1    .st_pass
+    C4_S_WAITCNT_LGKMCNT 0
+    C4_S_BARRIER
+%else
 %assign _i 0
 %rep NI
     C4_S_MOV_B32_LIT     31, (256 * _i)
@@ -462,6 +567,7 @@ times (256 - 64) db 0
 %endrep
     C4_S_WAITCNT_LGKMCNT 0
     C4_S_BARRIER
+%endif
 
 %assign _i 0
 %rep 16

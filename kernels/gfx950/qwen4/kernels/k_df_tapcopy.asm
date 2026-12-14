@@ -22,6 +22,9 @@ times (256 - 64) db 0
     C4_S_ADD_U32         14, 14, 13
     C4_S_ADD_U32         4, 4, 14
     C4_S_ADDC_U32        5, 5, R_IMM(0)
+    C4_S_OR_B32          15, 10, 11
+    C4_S_CMP_EQ_U32      15, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .contig
     C4_S_AND_B32         15, 12, R_IMM(3)
     C4_S_MUL_I32         15, 15, 9                  ; (r & 3) * src_stride
     C4_S_ADD_U32         15, 15, 13
@@ -31,6 +34,12 @@ times (256 - 64) db 0
     C4_S_CBRANCH_SCC1    .h0
     C4_S_ADD_U32         6, 6, 10
     C4_S_ADDC_U32        7, 7, 11
+    C4_S_BRANCH          .h0
+.contig:
+    C4_S_MUL_I32         15, 12, 9                  ; r * src_stride (pf_c1 T rows)
+    C4_S_ADD_U32         15, 15, 13
+    C4_S_ADD_U32         6, 6, 15
+    C4_S_ADDC_U32        7, 7, R_IMM(0)
 .h0:
     C4_GLOBAL_LOAD_DWORDX4 4, 1, 6, 0, 0
     C4_S_WAITCNT_VMCNT   0

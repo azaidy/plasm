@@ -42,8 +42,12 @@
 ; ============================================================================
 bits 64
 %include "../../../../toolchain/cdna4_gfx950.inc"
-
+%ifdef SMP_Q
+%include "c4_extra_gpuloop.inc"
+CDNA4_KERNEL_DESC 256, 96, 124992, 248, 80, 0x80
+%else
 CDNA4_KERNEL_DESC 256, 64, 124992, 248, 48, 0x80
+%endif
 times (256 - 64) db 0
 
 ; local encoders
@@ -142,8 +146,15 @@ times (256 - 64) db 0
 %endmacro
 
     C4_S_LOAD_DWORDX16   4, 0, 0
+%ifdef SMP_Q
+    C4_S_LOAD_DWORDX8    44, 0, 0x40                ; s[44:45]=q_out, s46=scale, s47=pad, s[48:49]=seed, s[50:51]=state
+%endif
     C4_S_WAITCNT_LGKMCNT 0
     C4_S_LOAD_DWORD      20, 6, 0                   ; anchor
+%ifdef SMP_Q
+    C4_S_LOAD_DWORD      47, 50, 0                  ; s47 = P (step state pos for Philox)
+    C4_S_LOAD_DWORD      72, 50, 20                 ; s72 = steps (state[5], prevents RNG repeat on reject!)
+%endif
 
     C4_V_AND_B32         V_J4, R_IMM(3), 0
     C4_V_LSHLREV_B32     V_J4, R_IMM(2), V_J4       ; 4j
@@ -319,6 +330,9 @@ times (256 - 64) db 0
     C4_VOP2_DPP          0x01, V_SC, V_ACC, V_ACC, DPP_QUAD_PERM(2,3,0,1), 0xF, 0xF, 0
     C4_HAZ_DPP
     C4_VOP2_DPP          0x01, V_KEY, V_SC, V_SC, DPP_QUAD_PERM(1,0,3,2), 0xF, 0xF, 0
+%ifdef DF_BETA_HEX
+    C4_V_MUL_F32_LIT     V_KEY, DF_BETA_HEX, V_KEY
+%endif
     C4_V_ADD_F32         V_SC, R_VSRC(V_KEY), V_VAL
 
     ; valid = id < V && score > -2^99; key = valid ? score : -inf
@@ -329,12 +343,111 @@ times (256 - 64) db 0
     C4_V_MOV_B32         V_TMP, R_VSRC(V_KEY)
     C4_WAVE64_MAX_F32    V_TMP, V_ACC
     C4_HAZ_DPP
+%ifdef SMP_Q
+    ; If scale != 0 (T > 0): sample c* ~ q = softmax((score - max) * scale) over the 16 candidates
+    ; and store (q_id[16], q_prob[16]) into q_out + e*128 for lossless min(1, p/q) rejection sampling!
+    C4_S_CMP_EQ_U32      46, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .greedy_sel
+    ; Only lanes j==0 (V_J4 == 0, i.e., lanes 0,4,8,...,60 -> c = 0..15) contribute to sum and store
+    C4_V_SUB_F32         V_ACC, R_VSRC(V_KEY), V_TMP
+%ifndef DF_ALPHA_HEX
+%define DF_ALPHA_HEX 0x3faccccd
+%endif
+    C4_V_MUL_F32_LIT     V_ACC, DF_ALPHA_HEX, V_ACC ; alpha_mul
+    C4_V_MUL_F32         V_ACC, 46, V_ACC
+    C4_V_EXP_F32         V_ACC, R_VSRC(V_ACC)
+    C4_HAZ_TRANS
+    C4_V_CMP_E64         C4_OP_CMP_EQ_U32, 26, R_IMM(0), R_VSRC(V_J4) ; j == 0
+    C4_S_AND_B64         26, 26, 24                                   ; valid & (j == 0)
+%ifndef DF_MINP_HEX
+%define DF_MINP_HEX 0x3ca3d70a                  ; lossless min-p = 0.02 pruning on draft q_c (+2.6% tok/step on SPEED-Bench)
+%endif
+%if DF_MINP_HEX != 0
+    C4_S_MOV_B32_LIT     70, DF_MINP_HEX
+    C4_V_CMP_E64         C4_OP_CMP_GT_F32, 70, R_VSRC(V_ACC), 70      ; w_c > min_p (max w_c == 1.0!)
+    C4_S_AND_B64         26, 26, 70
+%endif
+    C4_V_CNDMASK_B32_E64 V_ACC, R_IMM(0), R_VSRC(V_ACC), 26           ; w_c (0 if !valid or j!=0)
+    C4_V_MOV_B32         V_TMP, R_VSRC(V_ACC)
+    C4_WAVE64_SUM_F32    V_TMP, V_ST                                  ; W = sum w_c
+    C4_HAZ_DPP
+    C4_V_RCP_F32         V_TMP, R_VSRC(V_TMP)
+    C4_HAZ_TRANS
+    C4_V_MUL_F32         V_ACC, R_VSRC(V_ACC), V_TMP                  ; q_c = w_c / W (sum == 1.0)
+    ; Store q_id[0..15] (0xFFFFFFFF if invalid) and q_prob[0..15] to q_out + e*128
+    C4_V_CNDMASK_B32_E64 V_ST, R_NEG(1), R_VSRC(V_ID), 24
+    C4_S_LSHL_B32        52, 21, R_IMM(7)                             ; e * 128
+    C4_S_ADD_U32         52, 44, 52
+    C4_S_ADDC_U32        53, 45, R_IMM(0)                             ; s[52:53] = q_out + e*128
+    C4_V_CMP_E64         C4_OP_CMP_EQ_U32, 54, R_IMM(0), R_VSRC(V_J4) ; j == 0 (16 lanes: V_C4 = 4*c)
+    C4_S_AND_SAVEEXEC_B64 34, 54
+    C4_GLOBAL_STORE_DWORD V_C4, V_ST,  52, 0,  0
+    C4_GLOBAL_STORE_DWORD V_C4, V_ACC, 52, 64, 0
+    C4_S_MOV_B64         S_EXEC, 34
+    ; Check if any candidate is valid (if not, .nowin)
+    C4_S_MUL_I32_LIT     38, 21, SETB
+    C4_S_ADD_U32_LIT     33, 38, L_P + SETB
+    C4_S_AND_B64         26, 26, S_EXEC
+    C4_S_CBRANCH_SCC0    .nowin
+    ; Philox4x32-10: key=(seed_lo, seed_hi), counter=(P + e, steps, 1, 0) -> u_d in s56
+    C4_S_ADD_U32         56, 47, 21
+    C4_S_MOV_B32         57, 72
+    C4_S_MOV_B32         58, R_IMM(1)                                 ; stream 1 (independent of verifier stream 0!)
+    C4_S_MOV_B32         59, R_IMM(0)
+    C4_S_MOV_B32         60, 48
+    C4_S_MOV_B32         61, 49
+    C4_S_MOV_B32_LIT     62, 0xD2511F53
+    C4_S_MOV_B32_LIT     63, 0xCD9E8D57
+%rep 10
+    C4_S_MUL_HI_U32      64, 62, 56
+    C4_S_MUL_I32         65, 62, 56
+    C4_S_MUL_HI_U32      66, 63, 58
+    C4_S_MUL_I32         67, 63, 58
+    C4_S_XOR_B32         56, 66, 57
+    C4_S_XOR_B32         56, 56, 60
+    C4_S_MOV_B32         57, 67
+    C4_S_XOR_B32         58, 64, 59
+    C4_S_XOR_B32         58, 58, 61
+    C4_S_MOV_B32         59, 65
+    C4_S_ADD_U32_LIT     60, 60, 0x9E3779B9
+    C4_S_ADD_U32_LIT     61, 61, 0xBB67AE85
+%endrep
+    C4_S_LSHR_B32        56, 56, R_IMM(8)
+    C4_V_CVT_F32_U32     V_TMP, 56
+    C4_V_MUL_F32_LIT     V_TMP, 0x33800000, V_TMP                     ; u_d in [0, 1)
+    ; Sequential scan over c = 0..15 (lane = 4*c): find first c where cumsum > u_d
+    C4_V_MOV_B32         V_ST, R_IMM(0)                               ; running cumsum
+    C4_S_MOV_B32         28, R_IMM(0)                                 ; selected lane (default last valid)
+    C4_S_MOV_B32         68, R_IMM(0)                                 ; cur lane = 0, 4, ..., 60
+.smp_scan:
+    C4_S_CMP_GE_U32      68, R_IMM(64)
+    C4_S_CBRANCH_SCC1    .smp_pick
+    C4_HAZ_READLANE
+    C4_V_READLANE_B32    69, V_ACC, 68                                ; q_c
+    C4_S_CMP_EQ_U32      69, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .smp_next
+    C4_S_MOV_B32         28, 68                                       ; fallback = last valid lane
+    C4_V_ADD_F32         V_ST, 69, V_ST
+    C4_V_CMP_E64         C4_OP_CMP_GT_F32, 70, R_VSRC(V_ST), R_VSRC(V_TMP)
+    C4_S_AND_B64         70, 70, S_EXEC
+    C4_S_CBRANCH_SCC1    .smp_pick
+.smp_next:
+    C4_S_ADD_U32         68, 68, R_IMM(4)
+    C4_S_BRANCH          .smp_scan
+.smp_pick:
+    ; s28 = 4 * c* -> jump into existing pred-set + out store path!
+    C4_S_BRANCH          .have_lane
+.greedy_sel:
+%endif
     C4_V_CMP_E64         0x42, 26, R_VSRC(V_KEY), R_VSRC(V_TMP)
     C4_S_MUL_I32_LIT     38, 21, SETB
     C4_S_ADD_U32_LIT     33, 38, L_P + SETB         ; next pred set: L_P + (e+1)*SETB
     C4_S_AND_B64         26, 26, 24                 ; scc = some valid lane has the max
     C4_S_CBRANCH_SCC0    .nowin
     S_FF1_I32_B64        28, 26
+%ifdef SMP_Q
+.have_lane:
+%endif
     C4_S_LSHR_B32        29, 28, R_IMM(2)           ; c*
     C4_S_LSHR_B32        38, 29, R_IMM(3)
     C4_S_LSHL_B32        38, 38, R_IMM(9)

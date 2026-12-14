@@ -135,8 +135,14 @@ times (256 - 64) db 0
     C4_V_MOV_B32         10, 26
     C4_V_MOV_B32         1, R_IMM(0)
     C4_GLOBAL_STORE_DWORDX4 1, 4, 4, 0, 0           ; state P, K, k, count
+%if ACC_N == 7
+    C4_S_ADD_U32         45, 22, R_IMM(1)           ; n_commit = k_last + 1 (1..8) for lazy GDN
+    C4_V_MOV_B32         11, 45
+    C4_GLOBAL_STORE_DWORDX4 1, 8, 4, 16, 0          ; stop, steps, acc, n_commit
+%else
     C4_GLOBAL_STORE_DWORDX2 1, 8, 4, 16, 0          ; stop, steps
     C4_GLOBAL_STORE_DWORD 1, 10, 4, 24, 0           ; acc
+%endif
     C4_S_WAITCNT_VMCNT   0                          ; ring + history before the mirror
     C4_V_MOV_B32         12, 26
     C4_V_MOV_B32         13, 24

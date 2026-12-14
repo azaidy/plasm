@@ -24,8 +24,13 @@
 ;   (gfx1201: 256 / 256 / 3584, B = 4 only, 8-bit slot bytes, 32 entries).
 ; ============================================================================
 bits 64
+%ifdef FP8X
+%include "moe_common.inc"
+%include "c4_extra_moe.inc"
+%else
 %include "../../../../toolchain/cdna4_gfx950.inc"
 %include "pf_runahead.inc"
+%endif
 %include "c4_extra_router.inc"
 
 ; ----------------------------------------------------------------------------
@@ -167,6 +172,10 @@ bits 64
     C4_GLOBAL_STORE_DWORD 1, 25, 6, 0, 0
 %endmacro
 
+%ifdef FP8X
+CDNA4_KERNEL_DESC 256, 96, 1280, 132, 80, 0x80
+times (256 - 64) db 0
+%else
 CDNA4_KERNEL_DESC 256, 96, 1280, 132, 62, 0x80
 times (256 - 64) db 0
 %ifdef B8                              ; -DB8 (k_router_select_dedup_b8.bin): WG 1 = half 1
@@ -174,16 +183,25 @@ times (256 - 64) db 0
 %else
     PF_ENTRY 1                         ; run-ahead prefetch WGs: tgid >= 1
 %endif
+%endif
 
     C4_S_LOAD_DWORDX8    4, 0, 0                    ; s[4:5]=topk_ids, s[6:7]=topk_w, s[8:9]=logits, s[10:11]=u_ids
     C4_S_LOAD_DWORDX4    16, 0, 32                  ; s[16:17]=u_mask, s[18:19]=u_slots
     C4_S_LOAD_DWORD      22, 0, 48                  ; s22 = n_tok
     C4_S_LOAD_DWORDX8    52, 0, 56                  ; s[52:53]=y_sg, s[54:55]=W_sg, s[56:57]=x, s58=y_stride, s59=x_stride
+%ifdef FP8X
+    C4_S_LOAD_DWORDX2    62, 0, 88                  ; s[62:63] = xq_out (0 = skip; fp8[4][2048] + f32[4][16] at +8192)
+%endif
     C4_V_READFIRSTLANE_B32 23, R_VSRC(0)
     C4_S_LSHR_B32        23, 23, R_IMM(6)           ; s23 = tok = wave id
     C4_V_AND_B32         30, R_IMM(63), 0           ; lane
     C4_V_LSHLREV_B32     1, R_IMM(2), 30            ; lane * 4
     C4_S_WAITCNT_LGKMCNT 0
+%ifdef FP8X
+    ; 2-WG FP8X mode: WG 1 (tgid != 0) runs x -> xq_out quantization in parallel with WG 0!
+    C4_S_CMP_LG_U32      2, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .fp8x_wg1
+%endif
 %ifdef B8                              ; WG 1: all pointers but W_sg + ACT_H1_OFF
     C4_S_CMP_EQ_U32      2, R_IMM(0)
     C4_S_CBRANCH_SCC1    .b8_h0
@@ -284,6 +302,9 @@ times (256 - 64) db 0
     C4_S_WAITCNT_LGKMCNT 0
     C4_V_CMP_EQ_U32      R_VSRC(9), 0               ; first = (f == i)
     C4_HAZ_VALU_SGPR
+%ifdef FP8X
+    C4_S_MOV_B64         26, S_VCC                  ; save unique-expert bitmask for n_uniq
+%endif
     C4_V_MBCNT_LO_U32_B32 10, S_VCC_LO, R_IMM(0)
     C4_V_MBCNT_HI_U32_B32 10, S_VCC_HI, R_VSRC(10)  ; rank
     C4_V_LSHLREV_B32     11, R_IMM(2), 9
@@ -312,9 +333,89 @@ times (256 - 64) db 0
     C4_DS_READ_B32       3, 1, 0x100
     C4_DS_READ_B32       4, 1, 0x200
     C4_S_WAITCNT_LGKMCNT 0
+%ifdef FP8X
+    ; Store n_uniq (U <= 32 for B=4) into uniq_ids[47] (lane 47 sees all bits 0..46)
+    C4_V_MBCNT_LO_U32_B32 18, 26, R_IMM(0)
+    C4_V_MBCNT_HI_U32_B32 18, 27, R_VSRC(18)
+    C4_V_CMP_EQ_U32      R_IMM(47), 0
+    C4_HAZ_VALU_SGPR
+    C4_V_CNDMASK_B32     2, R_VSRC(2), 18
+%endif
     C4_GLOBAL_STORE_DWORD 1, 2, 10, 0, 0
     C4_GLOBAL_STORE_DWORD 1, 3, 16, 0, 0
     C4_GLOBAL_STORE_DWORD 1, 4, 18, 0, 0
 .done:
     C4_S_ENDPGM
+%ifdef FP8X
+.fp8x_wg1:
+    ; WG 1 (4 waves = 4 tokens): load x[tok] -> quantize FP8 -> store xq_out (parallel with WG 0!)
+    C4_S_OR_B32          60, 62, 63
+    C4_S_CMP_EQ_U32      60, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .done
+    C4_S_MUL_I32         60, 23, 59
+    C4_S_ADD_U32         56, 56, 60                 ; x += tok * x_stride
+    C4_S_ADDC_U32        57, 57, R_IMM(0)
+    C4_V_LSHLREV_B32     64, R_IMM(4), 30           ; lane * 16
+    C4_S_MOV_B32_LIT     60, 4096
+    C4_V_ADD_U32         65, 60, 64                 ; lane * 16 + 4096
+%assign _q 0
+%rep 8
+    C4_GLOBAL_LOAD_DWORDX4 (100 + _q * 4), (64 + (_q >> 2)), 56, ((_q & 3) * 1024), 0
+%assign _q (_q + 1)
+%endrep
+    C4_S_ADD_U32_LIT     72, 62, 8192
+    C4_S_ADDC_U32        73, 63, R_IMM(0)
+    C4_S_LSHL_B32        60, 23, R_IMM(6)           ; tok * 64
+    C4_S_ADD_U32         72, 72, 60
+    C4_S_ADDC_U32        73, 73, R_IMM(0)
+    C4_S_LSHL_B32        60, 23, R_IMM(11)          ; tok * 2048
+    C4_S_ADD_U32         62, 62, 60
+    C4_S_ADDC_U32        63, 63, R_IMM(0)
+    FP8_QX_CONST         64                         ; s[64..70]
+    C4_V_AND_B32         66, R_IMM(31), 30
+    C4_V_CMP_E64         C4_OP_CMP_EQ_U32, 74, R_IMM(0), R_VSRC(66)
+    C4_V_LSHRREV_B32     66, R_IMM(5), 30
+    C4_V_LSHLREV_B32     66, R_IMM(2), 66
+    C4_S_WAITCNT_VMCNT   0
+    C4_HAZ_EXEC_DPP
+%assign _q 0
+%rep 8
+%assign _xb (100 + 4 * _q)
+%assign _i 0
+%rep 4
+    C4_V_BFE_U32         8, R_VSRC(_xb + _i), R_IMM(16), R_IMM(1)
+    C4_V_ADD3_U32        (_xb + _i), R_VSRC(_xb + _i), 64, R_VSRC(8)
+    C4_V_AND_B32         (_xb + _i), 65, (_xb + _i)
+%assign _i (_i + 1)
+%endrep
+    C4_V_AND_B32         8, 66, _xb
+    C4_V_AND_B32         9, 66, (_xb + 1)
+    C4_V_AND_B32         10, 66, (_xb + 2)
+    C4_V_AND_B32         11, 66, (_xb + 3)
+    C4_V_MAX3_F32        8, R_VSRC(8), R_VSRC(9), R_VSRC(10)
+    C4_V_MAX_F32         8, R_VSRC(11), 8
+    C4_HALF32_RED        C4_RED_MAX_F32, 8, 9
+    C4_V_MAX_F32         8, 67, 8
+    C4_V_MUL_F32         8, 68, 8
+    C4_V_RCP_F32         9, R_VSRC(8)
+    C4_HAZ_TRANS
+%assign _i 0
+%rep 4
+    C4_V_MUL_F32         (_xb + _i), R_VSRC(9), (_xb + _i)
+    C4_V_MIN_F32         (_xb + _i), 69, (_xb + _i)
+    C4_V_MAX_F32         (_xb + _i), 70, (_xb + _i)
+%assign _i (_i + 1)
+%endrep
+    C4_V_CVT_PK_FP8_F32  10, R_VSRC(_xb), R_VSRC(_xb + 1), 0
+    C4_V_CVT_PK_FP8_F32  10, R_VSRC(_xb + 2), R_VSRC(_xb + 3), 1
+    C4_GLOBAL_STORE_DWORD 1, 10, 62, (_q * 256), 0
+    C4_S_AND_SAVEEXEC_B64 76, 74
+    C4_GLOBAL_STORE_DWORD 66, 8, 72, (_q * 8), 0
+    C4_S_MOV_B64         S_EXEC, 76
+    C4_HAZ_EXEC_DPP
+%assign _q (_q + 1)
+%endrep
+    C4_S_ENDPGM
+%else
     PF_PATH 0x58, 8
+%endif

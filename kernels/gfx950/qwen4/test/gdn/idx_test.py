@@ -248,7 +248,7 @@ def build_k3():
         kc[Vmax:] = 0x7F                     # NaN rows: blocks >= V must not count
         bq, bk = j.buf(q), j.buf(kc)
         ws = j.buf(0x8000 + 64)
-        mk = j.buf(np.full(B * 512, 0xEE, np.uint8))
+        mk = j.buf(np.full(B * 4096, 0xEE, np.uint8))
         ka = Kernarg().ptr(bq).ptr(bk).ptr(ws).ptr(mk).u32(base)
         j.launch(k, ka, grid_x=B * 32 * 256, block_x=256, lds=4352)
         sc = np.zeros((2, B, 2048))
@@ -266,7 +266,7 @@ def check_k3(out, meta, ref):
     for m, (sc, mag) in zip(meta, ref):
         B, base = m["B"], m["base"]
         gs = Job.view(out, m["ws"], F32, B * 2048).reshape(B, 2048)
-        mk = Job.view(out, m["mask"], np.uint32, B * 128).reshape(B, 128)
+        mk = Job.view(out, m["mask"], np.uint32, B * 1024).reshape(B, 1024)
         cnt = Job.view(out, m["ws"] + 0x8000, np.uint32, 16)
         s = []
         good = bool(np.all(cnt == 0))
@@ -284,10 +284,13 @@ def check_k3(out, meta, ref):
             bits = np.unpackbits(mk[t, 64:128].view(np.uint8), bitorder="little").astype(bool)
             want = select_ref(gs[t].astype(np.float64), V)      # rule on the kernel's own scores
             want_np = select_ref(r, V)
-            gm = mk[t, 0] == V and np.array_equal(bits, want)
+            sel_got = mk[t, 128:640]
+            sel_want = np.flatnonzero(want).astype(np.uint32)
+            gsel = bool(np.array_equal(sel_got, sel_want))
+            gm = mk[t, 0] == V and np.array_equal(bits, want) and gsel
             ties = int(np.sum(gs[t, :V] == np.sort(gs[t, :V])[-512]))
             s.append(f"p={p} V={V} scores max err / sum|q||k| {np.max(e / np.maximum(mag[t, :V], 1e-30)):.1e} "
-                     f"{'ok' if gsc else 'BAD'}, mask {'ok' if gm else 'BAD'} (ties at T: {ties}, "
+                     f"{'ok' if gsc else 'BAD'}, mask {'ok' if gm else 'BAD'} sel {'ok' if gsel else 'BAD'} (ties at T: {ties}, "
                      f"vs numpy scores: {int(np.sum(bits != want_np))} bits differ)")
             good &= gsc and bool(gm)
         print(f"  {m['kind']:4s} base={base} B={B}: {'PASS' if good else 'FAIL'}\n    " + "\n    ".join(s))
@@ -325,7 +328,7 @@ def build_k4():
     # (B, seq_len, kind): rand = 512 random blocks, low = blocks 0..511 (whole sub-chunks masked),
     # all = every bit set, hdr0 = V = 0 headers, none = mask pointer 0
     cases = [(4, 5000, "rand"), (1, 8192, "low"), (4, 2050, "rand"), (4, 8189, "rand"), (1, 3001, "high"),
-             (4, 6000, "all"), (4, 4093, "hdr0"), (4, 7000, "none"), (1, 2052, "rand"), (4, 2049, "none")]
+             (1, 5005, "draft3"), (4, 4093, "hdr0"), (4, 7000, "none"), (1, 2052, "rand"), (4, 2049, "none")]
     for B, L0, kind in cases:
         n = L0 + B - 1
         Kc = rng.normal(0, 1, (n + 64, 2, 256)).astype(F32)
@@ -335,24 +338,23 @@ def build_k4():
         Kc[rng.integers(0, n, 8)] *= 4.0
         Q = rng.normal(0, 1, (B, 16, 256)).astype(F32)
         G = rng.normal(0, 1, (B, 16, 256)).astype(F32)
-        mrow = np.zeros((B, 128), np.uint32)
+        mrow = np.zeros((B, 1024), np.uint32)
         masks = []
         for t in range(B):
-            V = (L0 + t) >> 2
+            V = ((L0 - 2) >> 2) if kind == "draft3" else ((L0 + t) >> 2)
             if V <= 512 or kind in ("hdr0", "none"):
                 masks.append(None)
                 continue
             sel = np.zeros(2048, bool)
-            if kind == "rand":
+            if kind in ("rand", "draft3"):
                 sel[rng.choice(V, 512, replace=False)] = True
             elif kind == "low":
                 sel[:512] = True
             elif kind == "high":
                 sel[V - 512:V] = True
-            else:
-                sel[:] = True
             mrow[t, 0] = V
-            mrow[t, 64:] = np.packbits(sel, bitorder="little").view(np.uint32)
+            mrow[t, 64:128] = np.packbits(sel, bitorder="little").view(np.uint32)
+            mrow[t, 128:640] = np.flatnonzero(sel).astype(np.uint32)
             keep = np.repeat(sel, 4)[:8192] | (np.arange(8192) >> 2 >= V)
             masks.append(keep)
         kco, vco, qo, go = j.buf(bf16bits(Kc)), j.buf(bf16bits(Vc)), j.buf(Q), j.buf(G)
@@ -405,7 +407,7 @@ def build_time():
     k3 = j.blob((KB / "k_idx_select.bin").read_bytes())
     q = j.buf(fp8_enc(rng.normal(0, 1, (4, 4, 128))))
     ws = j.buf(0x8000 + 64)
-    mk = j.buf(4 * 512)
+    mk = j.buf(4 * 4096)
     kcs = [j.buf(fp8_enc(rng.normal(0, 1, (2048, 128)))) for _ in range(4)]
     for B, base in ((4, 8188), (4, 4092), (4, 2100), (1, 8191), (4, 2040)):
         for r in range(REPS):
@@ -420,13 +422,14 @@ def build_time():
     o = j.buf(4 * 4096 * 4)
     for T in (8192, 4096):
         L0 = T - 3
-        mrow = np.zeros((4, 128), np.uint32)
+        mrow = np.zeros((4, 1024), np.uint32)
         for t in range(4):
             V = (L0 + t) >> 2
             sel = np.zeros(2048, bool)
             sel[rng.choice(V, 512, replace=False)] = True
             mrow[t, 0] = V
-            mrow[t, 64:] = np.packbits(sel, bitorder="little").view(np.uint32)
+            mrow[t, 64:128] = np.packbits(sel, bitorder="little").view(np.uint32)
+            mrow[t, 128:640] = np.flatnonzero(sel).astype(np.uint32)
         m = j.buf(mrow)
         for kern, mp, name in ((kl, None, "long (step 1)"), (ki, m, "idx, mask"), (ki, None, "idx, no mask")):
             for r in range(REPS):
